@@ -214,14 +214,14 @@ One WebSocket per host, JSON messages, opened by the client at `/v1/client`.
 | server → client | `challenge` | A nonce, the server's version and protocol number. |
 | client → server | `hello` | Host name, public key, signature over the nonce, its version. On another version, an `update` note saying what it is doing about it. |
 | server → client | `pending` | The key is not approved yet. The connection closes. |
-| server → client | `welcome` | Accepted. Carries a short-lived API token and the heartbeat interval. |
+| server → client | `welcome` | Accepted. Carries the heartbeat interval. No token: the host signs its HTTP calls with its key (§9). |
 | client → server | `sync` | The full view: capacity, features, running attempts, finished-but-unacknowledged attempts. |
 | client → server | `status` | Heartbeat: measured load, reserved counts, running attempts. |
 | server → client | `assign` | An attempt and its job. |
 | client → server | `decline` | The host will not run it, with a reason. |
 | client → server | `started` | The first session exists. |
 | client → server | `progress` | A note from the harness. |
-| client → server | `ended` | Outcome, reason and per-stage results, each with its optional `handoff` and `usage` (§5). |
+| client → server | `ended` | Outcome, reason and per-stage results, each with its optional `handoff` and `usage` (§5), and the host's signed run record (§9.2). |
 | server → client | `ack` | The `ended` was recorded. |
 | server → client | `cancel` | Stop this attempt. |
 
@@ -270,13 +270,14 @@ State is reconciled, not assumed. Both sides can restart at any time.
 
 ## 9. HTTP API
 
-Bearer token on every call except health. The admin token may do everything. A host's API token may submit, read, cancel and requeue.
+Every call except health is signed with an Ed25519 key (§9.1); there are no bearer tokens. A key with role `admin` may do everything. A `submitter` key or an approved host may submit, read, cancel and requeue; the calls marked Admin below are refused to them with 403.
 
 | Call | Purpose |
 |---|---|
 | `POST /v1/jobs` | Submit. Body is one Jobfile as text, or `{ "jobs": [text...], "overrides"?: { on, priority, begin } }` as an atomic batch. |
 | `GET /v1/jobs` | Non-terminal jobs. `?all=1`, `?state=a,b`, `?project=`. |
 | `GET /v1/job?id=` | One job with its text and attempts. Each stage in `result` may carry `handoff` and `usage` (§5). |
+| `GET /v1/job/provenance?id=` | The run records hosts signed for the job's attempts, with each host's public key (§9.2). |
 | `POST /v1/job/cancel?id=` | Cancel. Immediate before start; a request to the host after. |
 | `POST /v1/job/requeue?id=` | Run a failed or cancelled job again. |
 | `POST /v1/job/abandon?id=` | Admin. Give up on a running job whose host is offline. |
@@ -293,9 +294,35 @@ Bearer token on every call except health. The admin token may do everything. A h
 | `GET /v1/events?after=&limit=&wait=` | A page of the changelog; `wait` long-polls up to 60 seconds. |
 | `GET /v1/events/stream?after=` | Server-sent events. `Last-Event-ID` also resumes. |
 | `POST`, `GET`, `DELETE /v1/subscriptions` | Admin. Webhooks. |
-| `GET /v1/health` | Version, protocol and `features` (`keyed-runs`), no token. |
+| `GET /v1/health` | Version, protocol and `features` (`keyed-runs`), unsigned. |
 
 Every mutation returns the changelog sequence it reached. Every read returns `as_of`.
+
+### 9.1 Signed requests
+
+Four headers carry the signature: `x-cnoc-key` (the key id), `x-cnoc-ts` (milliseconds since the epoch), `x-cnoc-nonce` (16 to 64 base64url characters, fresh per request) and `x-cnoc-signature` (base64 Ed25519 signature). The signed bytes are these lines joined by `\n`:
+
+```
+CNOC-HTTP/1
+<METHOD, upper case>
+<path and query, as sent>
+<x-cnoc-ts>
+<x-cnoc-nonce>
+<x-cnoc-key>
+<SHA-256 of the raw body, lower-case hex; of nothing for no body>
+```
+
+- The server refuses (401) a request whose timestamp is more than 5 minutes from its own clock either way (exactly 5 minutes is accepted), whose nonce it has already seen from that key within that window, whose key it does not know, or whose signature does not verify. It remembers at most 100,000 nonces; when full it answers 503 rather than forget one inside the window.
+- **Principals** are read from the server's trust directory (`--trust DIR` or `trustDir`), meant to be the `trust` directory of a checkout of a private, reviewed config repository: `keys/<role>/<id>.pub`, role `admin` or `submitter`, one SPKI PEM (or base64 SPKI DER) Ed25519 public key per file. `<id>` matches `[A-Za-z0-9._-]{1,64}`, is the `x-cnoc-key` value and is the actor on changelog events. An id under both roles is ignored. The server reads the directory again every 30 seconds and on SIGHUP; updating the checkout (`git pull`) is the operator's job. A directory that cannot be read keeps the last keys loaded.
+- **Hosts** sign with their `host.key` as `host:<name>`, verified against the key enrolled for that name, and only while the host is approved. A job's calls through the client's local socket (§5) are signed this way, so they act as the host.
+- `cnoc keygen ID` makes a key pair for the CLI; the CLI signs with `CNOC_KEY`/`CNOC_KEY_ID` or `"key"`/`"id"` in `~/.config/cnoc/cli.json`.
+
+### 9.2 Run records
+
+When an attempt ends the host signs a record of it with its `host.key` and sends it with `ended`: the exact JSON text of `{ v: 1, job, attempt, host, project, started_at, ended_at, outcome, reason, results_sha256, logs: [{ stage, sha256 }] }`, signed with the prefix `cnoc-run/1\n`. `results_sha256` is the SHA-256 of `JSON.stringify(results)`; `logs` hash each stage's saved scrollback on the host.
+
+- The server checks the signature against the host's enrolled key and that job, attempt, host, outcome and results match what it recorded, then stores the text and signature unchanged. A record that does not check out (or is missing) is not stored; the server logs it and emits `attempt.unsigned` with the problems.
+- `GET /v1/job/provenance?id=` returns the stored records with each host's current public key. `cnoc verify ID` checks each against that key, or one given with `--pubkey FILE`, and against the attempts the server reports, and exits 1 if any fails or there are none.
 
 ## 10. Changelog
 
@@ -330,7 +357,7 @@ Specified but not built:
 
 ## 12. Security
 
-- Whoever can submit a job can run a prompt on a host with that host's credentials. Guard the admin token, and guard the main branch of any ingested repository equally.
+- Whoever can submit a job can run a prompt on a host with that host's credentials. Guard admin and submitter private keys, the config repository the trust directory comes from, and the main branch of any ingested repository equally.
 - The server speaks plain HTTP. Run it behind TLS or on a private network.
 - The local socket is readable only by the client's user. A job's token is valid for that attempt only.
 - `ENV` is stored in the job text. Do not put secrets in it.
@@ -351,7 +378,7 @@ Specified but not built:
 
 `cnoc feed [--every DURATION] [--max N] [--dry-run] -- COMMAND [ARGS...]` is a client of the HTTP API. The server knows nothing about it.
 
-- COMMAND is executed directly, without a shell, as the leader of a new process group, with an environment that lacks `CNOC_TOKEN` and `CNOC_SOCK`. It has two minutes, 10,000 lines and 16 MiB of standard output; only the end of its standard error is kept, for the log. On expiry or overflow the process group is sent SIGTERM, then SIGKILL after a grace period, and if the output pipes are still open a second later (held by a descendant that left the group) the reads are abandoned. When the command exits, anything still alive in its group is stopped the same way.
+- COMMAND is executed directly, without a shell, as the leader of a new process group, with an environment that lacks `CNOC_TOKEN`, `CNOC_SOCK`, `CNOC_KEY` and `CNOC_KEY_ID`. It has two minutes, 10,000 lines and 16 MiB of standard output; only the end of its standard error is kept, for the log. On expiry or overflow the process group is sent SIGTERM, then SIGKILL after a grace period, and if the output pipes are still open a second later (held by a descendant that left the group) the reads are abandoned. When the command exits, anything still alive in its group is stopped the same way.
 - Its standard output is JSON lines, one template run each: `{ "template", "key"?, "set"?, "priority"?, "on"?, "begin"? }`. `template` is a name or a number; `set` maps ARG names to strings or to integers that JSON carries exactly (other numbers are refused, so a key cannot change by rounding); the last three are the overrides of §3.4. A null field is the same as an absent one. The key rules are those of §3.5; the server checks them. Blank lines are skipped. A line that is not a JSON object, or has an unknown or ill-typed field, is reported with its line number and skipped.
 - Each valid line is sent to `POST /v1/template/run` with `keyed: true`, so the server refuses a run for which neither the line nor the template gives a key. A key that exists answers `created: false` and creates nothing. Offering the whole backlog every pass is therefore safe, and the feeder holds no state.
 - A command that exits non-zero, is killed, times out or prints too much submits nothing from that pass.
@@ -359,7 +386,7 @@ Specified but not built:
 - On every pass with something to offer, before submitting, the feeder reads `GET /v1/health` and refuses to submit anything unless `features` lists `keyed-runs`: an older server would make a new numbered job of every run, and a restarted feeder would make another each time. Asking every pass means a server replaced by an older one under a running feeder gets no job from it. A run answer without `created` is treated the same way, as a second check.
 - A run request that is stopped or times out after it was sent is logged with its line, template and key as one whose job may have been created.
 - A run the server refuses (400, 404, 409, 422) is reported with its line number and the pass goes on. 401 or 403 ends the feeder. Any other failure (no connection, a server error, a malformed answer, no answer within 30 seconds) ends the pass.
-- The feeder exits 78 (`EX_CONFIG`) when the server lacks keyed runs or refuses the token, with or without `--every`, so that a service manager can be told not to restart it.
+- The feeder exits 78 (`EX_CONFIG`) when the server lacks keyed runs or refuses the key, with or without `--every`, so that a service manager can be told not to restart it.
 - A stop signal ends the command or the request in flight and sends no further lines; a second one exits at once.
 - Without `--every`: one pass, exit 1 if the command failed or any line was rejected. With it: passes start `DURATION` apart and never overlap; failures are logged and the loop goes on.
 - Output: one line per job created, one summary per pass (created, already there, rejected, held back). `--dry-run` runs the command and prints the runs it would offer, without contacting the server.

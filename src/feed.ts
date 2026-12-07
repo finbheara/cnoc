@@ -39,8 +39,8 @@ offered every pass.
   --dry-run          print the runs that would be offered, submit nothing
 
 COMMAND gets ${SOURCE_LIMITS.timeoutMs / 1000} seconds, ${SOURCE_MAX_LINES} lines and ${SOURCE_MAX_BYTES / 1024 / 1024} MiB of output. If it fails,
-times out or prints more, nothing from that pass is submitted. It does not get CNOC_TOKEN.
-Exits ${EXIT_FATAL} when carrying on cannot help: the server lacks keyed runs, or refuses the token.`;
+times out or prints more, nothing from that pass is submitted. It does not get CNOC_KEY or CNOC_TOKEN.
+Exits ${EXIT_FATAL} when carrying on cannot help: the server lacks keyed runs, or refuses the key.`;
 
 /** What `POST /v1/template/run` is sent. */
 export interface RunRequest {
@@ -102,7 +102,7 @@ export interface PassResult {
   failure?: string;
 }
 
-/** Carrying on cannot help: the server lacks keyed runs or refuses the token. Exits EXIT_FATAL. */
+/** Carrying on cannot help: the server lacks keyed runs or refuses the key. Exits EXIT_FATAL. */
 export class FeedFatal extends Error {}
 class FeedUsage extends Error {}
 
@@ -205,7 +205,7 @@ const FATAL_STATUS = new Set([401, 403]);
 function fatalIfAuth(e: unknown): void {
   const status = statusOf(e);
   if (status !== undefined && FATAL_STATUS.has(status))
-    throw new FeedFatal(`the server refused the token (${status}): ${(e as Error).message}`);
+    throw new FeedFatal(`the server refused the key (${status}): ${(e as Error).message}`);
 }
 
 const describe = (l: FeedLine): string => {
@@ -364,7 +364,7 @@ const pause = (ms: number, signal?: AbortSignal): Promise<void> =>
 /**
  * Runs the feeder and returns the exit status. A single pass is 1 if the command failed or any
  * line was rejected. A loop runs until `signal` aborts, logging failures and carrying on. Either
- * ends with EXIT_FATAL when the server lacks keyed runs or refuses the token.
+ * ends with EXIT_FATAL when the server lacks keyed runs or refuses the key.
  */
 export async function feed(opts: FeedOptions, deps: FeedDeps): Promise<number> {
   try {

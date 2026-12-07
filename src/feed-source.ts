@@ -44,7 +44,7 @@ export interface SourceOutput {
 }
 
 /** Names the source command never sees: the feeder's credential and the job socket. */
-const WITHHELD_ENV = ["CNOC_TOKEN", "CNOC_SOCK"];
+const WITHHELD_ENV = ["CNOC_TOKEN", "CNOC_SOCK", "CNOC_KEY", "CNOC_KEY_ID"];
 
 const groupAlive = (pid: number): boolean => {
   try {

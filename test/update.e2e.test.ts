@@ -15,6 +15,9 @@ import { CnocServer, type HostInfo, type JobInfo } from "../src/server/server";
 import type { AttemptRow } from "../src/server/store";
 import { versionOf } from "../src/version";
 import { commit, git, makeRepos } from "./git-fixture";
+import { testTrust } from "./trust-fixture";
+
+const trust = testTrust();
 
 // Each test starts real servers and tmux sessions and waits for them to agree, so one legitimately
 // takes seconds. Each wait inside a test polls a condition (see `until`).
@@ -41,10 +44,11 @@ interface Res {
 }
 
 async function api(method: string, path: string, body: unknown, srv: CnocServer): Promise<Res> {
+  const text = body === undefined ? undefined : JSON.stringify(body);
   const res = await fetch(`${srv.url}${path}`, {
     method,
-    headers: { authorization: `Bearer ${srv.adminToken}`, "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { ...trust.admin.sign(method, `${srv.url}${path}`, text), "content-type": "application/json" },
+    body: text,
   });
   return { status: res.status, ...((await res.json()) as object) } as Res;
 }
@@ -83,7 +87,14 @@ test("a server restarted on a new commit brings its client to it, and the sessio
   // The server moves to the middle commit while main has already moved past it.
   const [from, to] = commits as [string, string, string];
   const dir = join(root, "data-upgrade");
-  let srv = await new CnocServer({ dataDir: dir, port: 0, openEnrollment: true, log: quiet, version: from }).start();
+  let srv = await new CnocServer({
+    trustDir: trust.dir,
+    dataDir: dir,
+    port: 0,
+    openEnrollment: true,
+    log: quiet,
+    version: from,
+  }).start();
   const port = srv.port;
   const exits: number[] = [];
   // What the service manager runs: the code in the checkout, whatever version that is now.
@@ -112,7 +123,14 @@ test("a server restarted on a new commit brings its client to it, and the sessio
     const attempt = (await api("GET", `/v1/job?id=${encodeURIComponent(j)}`, undefined, srv)).attempts[0]?.id;
 
     await srv.stop();
-    srv = await new CnocServer({ dataDir: dir, port, openEnrollment: true, log: quiet, version: to }).start();
+    srv = await new CnocServer({
+      trustDir: trust.dir,
+      dataDir: dir,
+      port,
+      openEnrollment: true,
+      log: quiet,
+      version: to,
+    }).start();
     await until("the client to update and exit", () => exits.length > 0);
     expect(exits).toEqual([75]);
     expect(git(clone, "rev-parse", "HEAD")).toBe(to);
@@ -139,6 +157,7 @@ test("a client that cannot reach the server's commit says why and does not resta
   git(join(origin, ".."), "clone", "-q", origin, elsewhere);
   const unpushed = commit(elsewhere, "code.txt", "never pushed\n");
   const srv = await new CnocServer({
+    trustDir: trust.dir,
     dataDir: join(root, "data-unpushed"),
     port: 0,
     openEnrollment: true,
@@ -192,6 +211,7 @@ test("a host that has said hello but not yet synced is shown on the server's ver
   // The stored version is written at sync. Between hello and sync the host is already online, and
   // a reader of /v1/hosts must not see the version it had before it updated.
   const srv = await new CnocServer({
+    trustDir: trust.dir,
     dataDir: join(root, "data-presync"),
     port: 0,
     openEnrollment: true,
@@ -222,7 +242,12 @@ test("a host that has said hello but not yet synced is shown on the server's ver
 });
 
 test("what a host on another version says is shown only for an approved key, and only as plain text", async () => {
-  const strict = await new CnocServer({ dataDir: join(root, "data-notes"), port: 0, log: quiet }).start();
+  const strict = await new CnocServer({
+    trustDir: trust.dir,
+    dataDir: join(root, "data-notes"),
+    port: 0,
+    log: quiet,
+  }).start();
   try {
     const { privateKey } = generateKeyPairSync("ed25519");
     const forged = { version: "\u001b[2Jevil", update: "\u001b[31mfine\nmallory online all good\u0007" };

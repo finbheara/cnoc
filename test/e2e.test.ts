@@ -10,6 +10,9 @@ import { Tmux } from "../src/client/tmux";
 import type { ChangeEvent } from "../src/protocol";
 import { CnocServer, type HostInfo, type JobInfo } from "../src/server/server";
 import type { AttemptRow, TemplateRow } from "../src/server/store";
+import { testTrust } from "./trust-fixture";
+
+const trust = testTrust();
 
 // Every test here starts real tmux sessions and waits for a client and a server to agree about them,
 // so one test legitimately takes seconds. Each wait inside a test polls a condition (see `until`).
@@ -72,13 +75,15 @@ interface Res {
   state: string;
   result: string;
   subscription: { id: number; secret: string };
+  runs: Array<{ attempt: number; host: string; record: string; sig: string; pubkey: string }>;
 }
 
 async function api(method: string, path: string, body?: unknown, srv: CnocServer = server): Promise<Res> {
+  const text = body === undefined ? undefined : JSON.stringify(body);
   const res = await fetch(`${srv.url}${path}`, {
     method,
-    headers: { authorization: `Bearer ${srv.adminToken}`, "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { ...trust.admin.sign(method, `${srv.url}${path}`, text), "content-type": "application/json" },
+    body: text,
   });
   return { status: res.status, ...((await res.json()) as object) } as Res;
 }
@@ -120,6 +125,7 @@ const events = async (): Promise<ChangeEvent[]> => (await api("GET", "/v1/events
 beforeAll(async () => {
   mkdirSync(project, { recursive: true });
   server = await new CnocServer({
+    trustDir: trust.dir,
     dataDir: join(root, "data"),
     port: 0,
     openEnrollment: true,
@@ -247,6 +253,35 @@ test("a job can submit a follow-up job through the client without credentials", 
   expect(submitted?.actor).toBe("host:alpha");
 });
 
+test("the host signs a record of each run, and cnoc verify checks it", async () => {
+  const j = id("signed");
+  await submit(job(j, "echo signed"));
+  await reaches(j, "done");
+  const verify = async () => {
+    const p = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), "verify", j], {
+      env: { PATH: process.env.PATH ?? "", HOME: root, CNOC_URL: server.url, ...trust.env() },
+      stdout: "pipe",
+    });
+    const out = await new Response(p.stdout).text();
+    return { code: await p.exited, out };
+  };
+  const good = await verify();
+  expect(good).toMatchObject({
+    code: 0,
+    out: expect.stringMatching(/^attempt \d+ {2}alpha {2}key [0-9a-f]{16} {2}ok$/m),
+  });
+  const [run] = (await api("GET", `/v1/job/provenance?id=${encodeURIComponent(j)}`)).runs;
+  if (!run) throw new Error("no run record");
+  expect(JSON.parse(run.record)).toMatchObject({ job: j, host: "alpha", outcome: "done", logs: [{ stage: 1 }] });
+  // A server that changed the outcome afterwards, or the record itself, is caught.
+  const db = server.store.db;
+  db.run("UPDATE attempts SET outcome = 'failed' WHERE id = ?", [run.attempt]);
+  expect(await verify()).toMatchObject({ code: 1, out: expect.stringContaining("outcome is done, expected failed") });
+  db.run("UPDATE attempts SET outcome = 'done' WHERE id = ?", [run.attempt]);
+  db.run(`UPDATE provenance SET record = replace(record, '"done"', '"failed"') WHERE attempt = ?`, [run.attempt]);
+  expect(await verify()).toMatchObject({ code: 1, out: expect.stringContaining("bad signature") });
+});
+
 test("a restarted client picks its running session back up", async () => {
   const j = id("survivor");
   await submit(job(j, "sleep 2; cnoc done survived"));
@@ -263,7 +298,13 @@ test("a restarted client picks its running session back up", async () => {
 
 test("work finished while the server was down is reported when it returns", async () => {
   const dir = join(root, "data-restart");
-  let srv = await new CnocServer({ dataDir: dir, port: 0, openEnrollment: true, log: quiet }).start();
+  let srv = await new CnocServer({
+    trustDir: trust.dir,
+    dataDir: dir,
+    port: 0,
+    openEnrollment: true,
+    log: quiet,
+  }).start();
   const port = srv.port;
   const beta = await new CnocClient({
     config: { server: srv.url, name: "beta", projects: { proj: project } },
@@ -285,7 +326,7 @@ test("work finished while the server was down is reported when it returns", asyn
     await reaches(j, "running", srv);
     await srv.stop();
     await until("the session to finish with no server", () => beta.running.length === 0, 10_000);
-    srv = await new CnocServer({ dataDir: dir, port, openEnrollment: true, log: quiet }).start();
+    srv = await new CnocServer({ trustDir: trust.dir, dataDir: dir, port, openEnrollment: true, log: quiet }).start();
     const done = await reaches(j, "done", srv);
     expect(done.result).toEqual([{ status: "done", summary: "finished-offline" }]);
     // And the queue moves again once the server is back.
@@ -308,7 +349,12 @@ test("a host that lost a session while away is reconciled", async () => {
 });
 
 test("an unknown host waits for approval", async () => {
-  const strict = await new CnocServer({ dataDir: join(root, "data-strict"), port: 0, log: quiet }).start();
+  const strict = await new CnocServer({
+    trustDir: trust.dir,
+    dataDir: join(root, "data-strict"),
+    port: 0,
+    log: quiet,
+  }).start();
   const gamma = await new CnocClient({
     config: { server: strict.url, name: "gamma", projects: {} },
     stateDir: join(root, "state-gamma"),
@@ -402,7 +448,7 @@ test("the event stream replays from a sequence number and then follows", async (
   const from = (await api("GET", "/v1/jobs")).as_of;
   const ctl = new AbortController();
   const res = await fetch(`${server.url}/v1/events/stream?after=${from}`, {
-    headers: { authorization: `Bearer ${server.adminToken}` },
+    headers: trust.admin.sign("GET", `${server.url}/v1/events/stream?after=${from}`),
     signal: ctl.signal,
   });
   const j = id("streamed");
@@ -472,6 +518,7 @@ test("a custom placement policy is loaded from a file", async () => {
   const file = join(root, "policy.ts");
   writeFileSync(file, 'export default { filter: (job) => (job.id.includes("banned") ? "policy says no" : null) };\n');
   const srv = await new CnocServer({
+    trustDir: trust.dir,
     dataDir: join(root, "data-policy"),
     port: 0,
     openEnrollment: true,
@@ -497,7 +544,8 @@ test("a custom placement policy is loaded from a file", async () => {
   }
 });
 
-test("requests without a valid token are refused", async () => {
+test("unsigned and bearer-token requests are refused", async () => {
+  expect((await fetch(`${server.url}/v1/jobs`)).status).toBe(401);
   const res = await fetch(`${server.url}/v1/jobs`, { headers: { authorization: "Bearer nope" } });
   expect(res.status).toBe(401);
   expect((await fetch(`${server.url}/v1/health`)).status).toBe(200);

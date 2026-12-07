@@ -92,6 +92,14 @@ export interface AttemptEnd {
   reason: string | null;
   /** One entry per stage that produced a result. */
   results: StageResult[];
+  /** The host's signed account of the attempt (src/provenance.ts). */
+  provenance?: SignedRun;
+}
+
+/** A run record as sent and stored: the exact signed JSON text and its base64 Ed25519 signature. */
+export interface SignedRun {
+  record: string;
+  sig: string;
 }
 
 export interface Measured {
@@ -117,7 +125,7 @@ export interface ChangeEvent {
 export type ServerMsg =
   | { t: "challenge"; nonce: string; version: string; protocol: number }
   | { t: "pending"; fingerprint: string }
-  | { t: "welcome"; host: string; api_token: string; heartbeat_s: number }
+  | { t: "welcome"; host: string; heartbeat_s: number }
   | { t: "assign"; attempt: number; spec: JobSpec }
   | { t: "cancel"; attempt: number; reason: string }
   | { t: "ack"; attempt: number };

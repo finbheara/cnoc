@@ -11,6 +11,9 @@ import { Tmux } from "../src/client/tmux";
 import type { ChangeEvent } from "../src/protocol";
 import { CnocServer, type HostInfo, type JobInfo } from "../src/server/server";
 import { STANDARD_TOTAL, standardSession } from "./transcript-fixture";
+import { testTrust } from "./trust-fixture";
+
+const trust = testTrust();
 
 // Each test starts real tmux sessions and waits for client and server to agree, so one legitimately
 // takes seconds. Each wait inside a test polls a condition (see `until`).
@@ -38,10 +41,11 @@ interface Res {
 }
 
 async function api(method: string, path: string, body?: unknown): Promise<Res> {
+  const text = body === undefined ? undefined : JSON.stringify(body);
   const res = await fetch(`${server.url}${path}`, {
     method,
-    headers: { authorization: `Bearer ${server.adminToken}`, "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { ...trust.admin.sign(method, `${server.url}${path}`, text), "content-type": "application/json" },
+    body: text,
   });
   return { status: res.status, ...((await res.json()) as object) } as Res;
 }
@@ -84,7 +88,13 @@ const newClient = () =>
 
 beforeAll(async () => {
   mkdirSync(project, { recursive: true });
-  server = await new CnocServer({ dataDir: join(root, "data"), port: 0, openEnrollment: true, log: quiet }).start();
+  server = await new CnocServer({
+    trustDir: trust.dir,
+    dataDir: join(root, "data"),
+    port: 0,
+    openEnrollment: true,
+    log: quiet,
+  }).start();
   client = await newClient().start();
   await until("alpha online", async () =>
     (await api("GET", "/v1/hosts")).hosts.find((h) => h.name === "alpha" && h.online),
@@ -114,7 +124,7 @@ const ofJob = (jobId: string, type: string) => async () =>
 /** `cnoc show ID` against the test server. Asynchronous: the server answering it runs in this process. */
 async function show(jobId: string): Promise<string> {
   const p = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), "show", jobId], {
-    env: { PATH: process.env.PATH ?? "", HOME: root, CNOC_URL: server.url, CNOC_TOKEN: server.adminToken },
+    env: { PATH: process.env.PATH ?? "", HOME: root, CNOC_URL: server.url, ...trust.env() },
     stdout: "pipe",
   });
   return new Response(p.stdout).text();

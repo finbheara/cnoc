@@ -60,8 +60,14 @@ In rough order of value.
 
 ### 4. Trust
 
-- **Roles and more than one token.** There is one admin token. Outside submitters should be able to create held jobs that a person releases.
-- **Hold and release.**
+Built: no bearer tokens anywhere. Every HTTP call except health is signed with Ed25519 over method, path and query, timestamp, nonce and body hash, with a 5-minute window and a replay cache (SPEC §9.1). Principals are public keys in a trust directory from the private config repository, `keys/<role>/<id>.pub` with roles `admin` and `submitter`, re-read every 30 seconds and on SIGHUP. Hosts sign their HTTP calls, and a job's calls through the client, with their `host.key`; the token handed out at `welcome` is gone. Hosts also sign a record of every attempt they run, which the server checks and stores and `cnoc verify` checks again (SPEC §9.2). `cnoc keygen` makes a CLI key.
+
+Not built:
+
+- **Checkout roots.** A project path is used as given: no realpath check that it stays under allowed roots, and `cnoc ingest` follows symlinks under `jobs/`.
+- **Template-only intake.** A `submitter` key, a host, and a job through the client can still `POST /v1/jobs` raw Jobfile text. Submitters and remote or GitHub-sourced intake should be limited to `template run`, and the client's proxy narrowed to match. The roles exist; the limits do not.
+- **Hold and release.** Outside submitters should be able to create held jobs that a person releases.
+- **Pulling the trust directory.** The server re-reads it but never updates the checkout; a timer running `git pull` (and, later, verifying signed commits) is the operator's job.
 - **A directory repository** for host keys and version pins, so enrollment and upgrades are reviewed changes. Today approval is one CLI command and the version is whatever the server runs.
 - **Signed changelog entries** and prompts encrypted to host keys. These matter only if the server is ever run by someone else.
 

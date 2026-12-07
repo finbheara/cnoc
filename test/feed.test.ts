@@ -233,13 +233,13 @@ test("a server without keyed runs gets no submission at all, and the feeder exit
   expect(liar.calls.length).toBe(1);
 });
 
-test("a refused token stops the feeder with 78, in a loop too", async () => {
+test("a refused key stops the feeder with 78, in a loop too", async () => {
   for (const status of [401, 403]) {
-    const f = fake({ run: async () => Promise.reject(httpError(status, "bad token")) });
+    const f = fake({ run: async () => Promise.reject(httpError(status, "bad key")) });
     const backlog = source([line({ template: "lane", key: "a" }), line({ template: "lane", key: "b" })]);
     expect(await feed(parseFeedArgs(["--every", "1s", "--", ...backlog]), f.deps)).toBe(EXIT_FATAL);
     expect(f.calls.length).toBe(1);
-    expect(f.err.at(-1)).toBe(`[feed] the server refused the token (${status}): bad token; not retrying (exit 78)`);
+    expect(f.err.at(-1)).toBe(`[feed] the server refused the key (${status}): bad key; not retrying (exit 78)`);
   }
 });
 

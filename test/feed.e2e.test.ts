@@ -7,6 +7,9 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { specTempDir } from "../scripts/testkit";
 import { CnocServer } from "../src/server/server";
+import { type TestKey, testTrust } from "./trust-fixture";
+
+const trust = testTrust();
 
 // Each test starts the CLI several times, and each start is a fresh bun process.
 const FEED_E2E_TEST_TIMEOUT_MS = 30_000;
@@ -18,7 +21,7 @@ let server: CnocServer;
 let seq = 0;
 
 beforeAll(async () => {
-  server = await new CnocServer({ dataDir: join(root, "data"), port: 0, log: quiet }).start();
+  server = await new CnocServer({ trustDir: trust.dir, dataDir: join(root, "data"), port: 0, log: quiet }).start();
 });
 afterAll(async () => {
   await server.stop();
@@ -29,18 +32,19 @@ async function api(
   path: string,
   body?: unknown,
 ): Promise<{ status: number; template: { runs: number } }> {
+  const text = body === undefined ? undefined : JSON.stringify(body);
   const res = await fetch(`${server.url}${path}`, {
     method,
-    headers: { authorization: `Bearer ${server.adminToken}`, "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { ...trust.admin.sign(method, `${server.url}${path}`, text), "content-type": "application/json" },
+    body: text,
   });
   return { status: res.status, ...((await res.json()) as { template: { runs: number } }) };
 }
 const jobStatus = async (id: string) => (await api("GET", `/v1/job?id=${encodeURIComponent(id)}`)).status;
 
 /** Starts `cnoc feed` as its own process against the test server, never the one in the CLI config. */
-function startFeed(args: string[], to: { url: string; token: string } = { url: server.url, token: server.adminToken }) {
-  const env: Record<string, string | undefined> = { ...process.env, CNOC_URL: to.url, CNOC_TOKEN: to.token };
+function startFeed(args: string[], to: { url: string; key?: TestKey } = { url: server.url }) {
+  const env: Record<string, string | undefined> = { ...process.env, CNOC_URL: to.url, ...trust.env(to.key) };
   env.CNOC_SOCK = undefined;
   const p = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "cli.ts"), "feed", ...args], {
     env,
@@ -197,7 +201,7 @@ test("against a server without keyed runs, starting the feeder again and again c
       ["--every", "1s", "--", "cat", backlog],
       ["--", "cat", backlog],
     ]) {
-      const r = await startFeed(args, { url: old.url, token: "t" }).done;
+      const r = await startFeed(args, { url: old.url }).done;
       expect(r.code).toBe(78);
       expect(r.err.at(-1)).toMatch(/does not do keyed template runs.*\(exit 78\)$/);
     }
@@ -208,13 +212,16 @@ test("against a server without keyed runs, starting the feeder again and again c
   }
 });
 
-test("a wrong token ends the feeder with 78, even with --every", async () => {
+test("an unknown key ends the feeder with 78, even with --every", async () => {
   const name = await template("key: ${PROJECT}-${ISSUE}\n");
   const backlog = join(root, `${name}.jsonl`);
   writeFileSync(backlog, `${JSON.stringify({ template: name, set: { PROJECT: "myapp", ISSUE: "1" } })}\n`);
-  const r = await startFeed(["--every", "1s", "--", "cat", backlog], { url: server.url, token: "wrong" }).done;
+  const r = await startFeed(["--every", "1s", "--", "cat", backlog], {
+    url: server.url,
+    key: trust.add("admin", "not-listed", false),
+  }).done;
   expect(r.code).toBe(78);
-  expect(r.err.at(-1)).toMatch(/^\[feed\] the server refused the token \(401\).*not retrying \(exit 78\)$/);
+  expect(r.err.at(-1)).toMatch(/^\[feed\] the server refused the key \(401\).*not retrying \(exit 78\)$/);
   expect(await jobStatus(`${name}/myapp-1`)).toBe(404);
 });
 
@@ -230,7 +237,7 @@ test("SIGTERM during submission to a server that never answers ends the feeder p
   try {
     const backlog = join(root, "silent.jsonl");
     writeFileSync(backlog, ["a", "b", "c"].map((key) => `${JSON.stringify({ template: "t", key })}\n`).join(""));
-    const feeder = startFeed(["--every", "1h", "--", "cat", backlog], { url: silent.url, token: "t" });
+    const feeder = startFeed(["--every", "1h", "--", "cat", backlog], { url: silent.url });
     await inFlight;
     feeder.proc.kill("SIGTERM");
     const r = await feeder.done;

@@ -20,9 +20,11 @@ import {
 import { arch, cpus, freemem, homedir, loadavg, platform, totalmem } from "node:os";
 import { join, resolve } from "node:path";
 import { type Adapter, parseAdapter } from "../jobfile";
-import type { AttemptEnd, ClientMsg, Measured, Resources, ServerMsg } from "../protocol";
+import type { AttemptEnd, ClientMsg, Measured, Resources, ServerMsg, SignedRun } from "../protocol";
 import { PROTOCOL } from "../protocol";
+import { resultsHash, signRun } from "../provenance";
 import { readResult, wrongStage } from "../report";
+import { sha256hex, signHeaders } from "../signing";
 import { cleanUsage } from "../usage";
 import { APP_ROOT, runningVersion, runningVersionProblem } from "../version";
 import { AttemptRunner, type AttemptState } from "./runner";
@@ -78,7 +80,6 @@ export class CnocClient {
   private ws: WebSocket | null = null;
   private connected = false;
   private stopped = false;
-  private apiToken: string | null = null;
   private retryMs = 500;
   private timers = new Set<Timer>();
   private heartbeat: Timer | null = null;
@@ -301,7 +302,6 @@ export class CnocClient {
         this.retryMs = 300_000;
       } else if (this.connected) this.log("disconnected from server");
       this.connected = false;
-      this.apiToken = null;
       if (this.heartbeat) clearInterval(this.heartbeat);
       this.later(this.retryMs, () => this.connect());
       this.retryMs = Math.min(Math.max(this.retryMs, 500) * 2, 30_000);
@@ -344,7 +344,6 @@ export class CnocClient {
         }
       case "welcome":
         this.connected = true;
-        this.apiToken = msg.api_token;
         this.retryMs = 500;
         this.updater.clear();
         this.log(`connected as ${msg.host}`);
@@ -429,6 +428,7 @@ export class CnocClient {
         attempt: msg.attempt,
         spec,
         token: randomBytes(24).toString("base64url"),
+        started_at: Date.now(),
         stage: 0,
         phase: "launching",
         deadline: spec.time_s ? Date.now() + spec.time_s * 1000 : null,
@@ -468,13 +468,36 @@ export class CnocClient {
           results: state.results,
         }),
       )
-      .then((end) => {
+      .then((unsigned) => {
         this.runners.delete(state.attempt);
+        const end = { ...unsigned, provenance: this.signEnd(state, unsigned) };
         this.outbox.push(end);
         this.save();
         this.log(`attempt ${end.attempt} ${end.outcome}${end.reason ? ` (${end.reason})` : ""}`);
         this.send({ t: "ended", ...end });
       });
+  }
+
+  /** This host's signed account of an attempt it ran (src/provenance.ts). */
+  private signEnd(state: AttemptState, end: AttemptEnd): SignedRun {
+    const logs: Array<{ stage: number; sha256: string }> = [];
+    for (let stage = 1; stage <= state.spec.stages.length; stage++) {
+      const file = join(this.opts.stateDir, "logs", `${state.attempt}-${stage}.log`);
+      if (existsSync(file)) logs.push({ stage, sha256: sha256hex(readFileSync(file)) });
+    }
+    return signRun(this.key, {
+      v: 1,
+      job: state.spec.id,
+      attempt: state.attempt,
+      host: this.opts.config.name,
+      project: state.spec.project,
+      started_at: state.started_at ?? null,
+      ended_at: Date.now(),
+      outcome: end.outcome,
+      reason: end.reason,
+      results_sha256: resultsHash(end.results),
+      logs,
+    });
   }
 
   // ---- local API for the harness -------------------------------------------
@@ -514,14 +537,23 @@ export class CnocClient {
       return Response.json({ ok: true, recorded: Boolean(usage) });
     }
     if (url.pathname.startsWith("/v1/")) {
-      // A job may talk to the server (to submit follow-up jobs, say) without holding any credential of its own.
-      if (!this.connected || !this.apiToken)
-        return Response.json({ error: "client is not connected to the server" }, { status: 503 });
+      // A job may talk to the server (to submit follow-up jobs, say) without holding any credential of
+      // its own: the client signs the call with the host's key, so the server sees it as this host.
+      if (!this.connected) return Response.json({ error: "client is not connected to the server" }, { status: 503 });
+      const target = new URL(`${this.opts.config.server}${url.pathname}${url.search}`);
       const headers = new Headers(req.headers);
-      headers.set("authorization", `Bearer ${this.apiToken}`);
+      headers.delete("authorization");
       headers.delete("host");
-      const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
-      return fetch(`${this.opts.config.server}${url.pathname}${url.search}`, { method: req.method, headers, body });
+      const body = req.method === "GET" || req.method === "HEAD" ? undefined : new Uint8Array(await req.arrayBuffer());
+      const signed = signHeaders(
+        this.key,
+        `host:${this.opts.config.name}`,
+        req.method,
+        target.pathname + target.search,
+        body,
+      );
+      for (const [k, v] of Object.entries(signed)) headers.set(k, v);
+      return fetch(target, { method: req.method, headers, body });
     }
     return Response.json({ error: "no such route" }, { status: 404 });
   }

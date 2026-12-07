@@ -1,21 +1,23 @@
 #!/usr/bin/env bun
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { CnocClient, loadClientConfig } from "./client/client";
 import { feedCommand } from "./feed";
 import { JobfileError, checkTemplate, isTemplate, parseJob } from "./jobfile";
-import { type ChangeEvent, type Overrides, PROTOCOL } from "./protocol";
+import { type ChangeEvent, type Overrides, PROTOCOL, type SignedRun } from "./protocol";
+import { checkRun } from "./provenance";
 import { ReportError, parseHandoff, progress, report, snapshot } from "./report";
-import { CnocServer, type HostInfo, type JobInfo, type ServerOptions } from "./server/server";
+import { CnocServer, type HostInfo, type JobInfo, type ServerOptions, fingerprint } from "./server/server";
 import type { AttemptRow, TemplateRow } from "./server/store";
+import { KEY_ID, newKeyPair, readPrivateKey, signHeaders } from "./signing";
 import { formatUsage } from "./usage";
 import { printable, runningVersion, shortVersion } from "./version";
 
 const HELP = `cnoc - batch scheduling of agent harness sessions across persistent hosts
 
 Run the services
-  cnoc server [--data DIR] [--port 7878] [--host 127.0.0.1] [--config FILE] [--open-enrollment]
+  cnoc server [--data DIR] [--port 7878] [--host 127.0.0.1] [--trust DIR] [--config FILE] [--open-enrollment]
   cnoc client [--config ~/.config/cnoc/client.json] [--state ~/.local/state/cnoc]
   cnoc ingest DIR [--interval SECONDS]     submit every *.job under DIR/jobs, pulling DIR first if it is a git checkout
   cnoc feed [--every DUR] [--max 10] [--dry-run] -- COMMAND...
@@ -28,6 +30,7 @@ Jobs
   cnoc show ID [--json]
   cnoc cancel ID | requeue ID | abandon ID
   cnoc priority ID N                       move a job that has not been dispatched; higher goes first
+  cnoc verify ID [--pubkey FILE] [--json]  check the run records each host signed for the job
 
 Templates (cnoc t is short for cnoc template)
   cnoc template add FILE...                save a Jobfile so it can be started again and again
@@ -47,6 +50,10 @@ Hosts
   cnoc hosts approve NAME | drain NAME | undrain NAME
   cnoc attach ATTEMPT [STAGE]              read-only view of a session on this host
 
+Keys
+  cnoc keygen ID [--role admin|submitter] [--out ~/.config/cnoc/cli.key]
+                                           make a signing key; commit the .pub to the trust directory
+
 Changelog
   cnoc events [--after SEQ] [--follow] [--json]
 
@@ -58,7 +65,8 @@ Inside a job (the harness calls these)
   cnoc handoff BLOCKED -m "reason"         failed, recording how the work was left
   cnoc usage                               record token usage so far without ending; for a Stop hook
 
-Connection: CNOC_URL and CNOC_TOKEN, or ~/.config/cnoc/cli.json { "url", "token" }.
+Connection: CNOC_URL, CNOC_KEY (private key file) and CNOC_KEY_ID, or ~/.config/cnoc/cli.json
+{ "url", "key", "id" }. Every request is signed with that key; there are no tokens.
 Inside a job the client's local socket is used and no credential is needed.`;
 
 function parseArgs(argv: string[]): { pos: string[]; flags: Record<string, string | true>; sets: string[] } {
@@ -82,6 +90,7 @@ function parseArgs(argv: string[]): { pos: string[]; flags: Record<string, strin
   }
   return { pos, flags, sets };
 }
+const DEFAULT_KEY = "~/.config/cnoc/cli.key";
 const BOOLEAN = new Set(["all", "json", "follow", "open-enrollment", "help"]);
 const home = (p: string) => (p.startsWith("~/") ? join(homedir(), p.slice(2)) : p);
 const str = (v: string | true | undefined, fallback: string): string => (typeof v === "string" ? v : fallback);
@@ -111,22 +120,30 @@ async function api<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   const sock = process.env.CNOC_SOCK;
+  const text = body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body);
   let base: string;
-  let token: string | undefined;
+  let auth: Record<string, string>;
   let unix: string | undefined;
   if (sock && process.env.CNOC_TOKEN) {
-    [base, token, unix] = ["http://localhost", process.env.CNOC_TOKEN, sock];
+    // Inside a job: the attempt's own token, valid only on the client's local socket. The client signs onward.
+    [base, auth, unix] = ["http://localhost", { authorization: `Bearer ${process.env.CNOC_TOKEN}` }, sock];
   } else {
     const file = home("~/.config/cnoc/cli.json");
-    const cfg = existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as { url?: string; token?: string }) : {};
+    const cfg = existsSync(file)
+      ? (JSON.parse(readFileSync(file, "utf8")) as { url?: string; key?: string; id?: string })
+      : {};
     base = process.env.CNOC_URL ?? cfg.url ?? "http://127.0.0.1:7878";
-    token = process.env.CNOC_TOKEN ?? cfg.token;
-    if (!token) throw new CliError("no credentials: set CNOC_TOKEN or write ~/.config/cnoc/cli.json");
+    const keyFile = home(process.env.CNOC_KEY ?? cfg.key ?? DEFAULT_KEY);
+    const keyId = process.env.CNOC_KEY_ID ?? cfg.id;
+    if (!keyId || !existsSync(keyFile))
+      throw new CliError(`no key: run cnoc keygen ID, then set CNOC_KEY_ID (or "id" in ${file})`);
+    const u = new URL(`${base}${path}`);
+    auth = signHeaders(readPrivateKey(keyFile), keyId, method, u.pathname + u.search, text);
   }
   const res = await fetch(`${base}${path}`, {
     method,
-    headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { "content-type": contentType } : {}) },
-    body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+    headers: { ...auth, ...(body !== undefined ? { "content-type": contentType } : {}) },
+    body: text,
     ...(unix ? { unix } : {}),
     ...(signal ? { signal } : {}),
   } as RequestInit).catch((e: Error) => {
@@ -248,17 +265,18 @@ async function main(): Promise<void> {
         typeof flags.config === "string"
           ? (JSON.parse(readFileSync(home(flags.config), "utf8")) as Partial<ServerOptions>)
           : {};
+      const trust = typeof flags.trust === "string" ? flags.trust : file.trustDir;
       const server = await new CnocServer({
         ...file,
+        trustDir: trust ? home(trust) : undefined,
         dataDir: home(str(flags.data, file.dataDir ?? "~/.local/share/cnoc")),
         port: Number(str(flags.port, String(file.port ?? 7878))),
         hostname: str(flags.host, file.hostname ?? "127.0.0.1"),
         openEnrollment: flags["open-enrollment"] === true || file.openEnrollment === true,
       }).start();
       console.log(`[server] cnoc ${server.version} listening on ${server.url}`);
-      console.log(
-        `[server] admin token: ${join(home(str(flags.data, file.dataDir ?? "~/.local/share/cnoc")), "admin.token")}`,
-      );
+      console.log(`[server] trust directory: ${trust ? home(trust) : "none"} (re-read every 30s and on SIGHUP)`);
+      process.on("SIGHUP", () => server.auth.keyring.reload());
       process.on("SIGINT", () => void server.stop().then(() => process.exit(0)));
       process.on("SIGTERM", () => void server.stop().then(() => process.exit(0)));
       return;
@@ -269,6 +287,64 @@ async function main(): Promise<void> {
       const client = await new CnocClient({ config, stateDir: home(str(flags.state, "~/.local/state/cnoc")) }).start();
       process.on("SIGINT", () => void client.stop().then(() => process.exit(0)));
       process.on("SIGTERM", () => void client.stop().then(() => process.exit(0)));
+      return;
+    }
+
+    case "keygen": {
+      const id = need(0, "ID");
+      if (!KEY_ID.test(id)) throw new CliError(`ID must match ${KEY_ID}`);
+      const role = str(flags.role, "admin");
+      if (role !== "admin" && role !== "submitter") throw new CliError("--role is admin or submitter");
+      const out = home(str(flags.out, DEFAULT_KEY));
+      if (existsSync(out)) throw new CliError(`${out} exists; not replacing a key`);
+      const { privatePem, publicPem } = newKeyPair();
+      mkdirSync(dirname(out), { recursive: true, mode: 0o700 });
+      writeFileSync(out, privatePem, { mode: 0o600, flag: "wx" });
+      writeFileSync(`${out}.pub`, publicPem, { flag: "wx" });
+      console.log(`private key  ${out}  (keep it here; it never leaves this machine)`);
+      console.log(`public key   ${out}.pub`);
+      console.log(`\nCommit the public key to the config repository as trust/keys/${role}/${id}.pub:\n`);
+      console.log(publicPem.trimEnd());
+      console.log(
+        `\nThen point the CLI at it: ~/.config/cnoc/cli.json { "url": "...", "key": "${out}", "id": "${id}" }`,
+      );
+      return;
+    }
+
+    case "verify": {
+      const jobId = need(0, "ID");
+      const q = encodeURIComponent(jobId);
+      const [{ runs }, { attempts }] = await Promise.all([
+        api<{ runs: Array<SignedRun & { attempt: number; host: string; pubkey: string | null }> }>(
+          "GET",
+          `/v1/job/provenance?id=${q}`,
+        ),
+        api<{ attempts: AttemptRow[] }>("GET", `/v1/job?id=${q}`),
+      ]);
+      const pinned = typeof flags.pubkey === "string" ? readFileSync(home(flags.pubkey), "utf8") : null;
+      const checked = runs.map((r) => {
+        const a = attempts.find((x) => x.id === r.attempt);
+        const key = pinned ?? r.pubkey;
+        const problems = key
+          ? checkRun(key, r, {
+              job: jobId,
+              attempt: r.attempt,
+              host: r.host,
+              outcome: a?.outcome ?? undefined,
+              results: a?.result,
+            })
+          : [`host ${r.host} is not enrolled`];
+        return { ...r, record: JSON.parse(r.record) as unknown, ok: problems.length === 0, problems };
+      });
+      if (asJson) console.log(JSON.stringify(checked, null, 2));
+      else if (!checked.length) console.log(`no signed run records for ${jobId}`);
+      for (const c of asJson ? [] : checked) {
+        const fp = pinned ? "pinned key" : c.pubkey ? `key ${fingerprint(c.pubkey)}` : "no key";
+        console.log(`attempt ${c.attempt}  ${c.host}  ${fp}  ${c.ok ? "ok" : `FAILED: ${c.problems.join("; ")}`}`);
+      }
+      const unsigned = attempts.filter((a) => a.state === "ended" && !runs.some((r) => r.attempt === a.id));
+      for (const a of asJson ? [] : unsigned) console.log(`attempt ${a.id}  ${a.host}  no signed record`);
+      if (!checked.length || checked.some((c) => !c.ok)) process.exit(1);
       return;
     }
 

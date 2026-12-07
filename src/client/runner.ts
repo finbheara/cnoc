@@ -12,6 +12,8 @@ export interface AttemptState {
   attempt: number;
   spec: JobSpec;
   token: string;
+  /** When this host launched it. Absent in state saved by older clients. */
+  started_at?: number;
   stage: number;
   /** launching: the session may be half set up. prompted: the harness has its prompt. */
   phase: "launching" | "prompted";
