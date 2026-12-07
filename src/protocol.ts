@@ -8,8 +8,11 @@
  * checkout reports its commit instead: see `runningVersion()` in version.ts.
  */
 export const VERSION: string = process.env.CNOC_VERSION ?? "0.1.0";
-/** Bumped on any incompatible change to the messages below. */
-export const PROTOCOL = 1;
+/**
+ * Bumped on any incompatible change to the messages below.
+ * 2: `welcome` no longer carries an API token. HTTP calls are signed instead.
+ */
+export const PROTOCOL = 2;
 
 /** Named counters. Host capacity, job requests and fleet pools all use this shape. */
 export type Resources = Record<string, number>;
@@ -92,6 +95,12 @@ export interface AttemptEnd {
   reason: string | null;
   /** One entry per stage that produced a result. */
   results: StageResult[];
+  /**
+   * Canonical run record (`CNOC-RUN/1`) and the host key's signature over it.
+   * Present on `ended`. The server stores both after they verify.
+   */
+  run?: string;
+  run_sig?: string;
 }
 
 export interface Measured {
@@ -117,7 +126,7 @@ export interface ChangeEvent {
 export type ServerMsg =
   | { t: "challenge"; nonce: string; version: string; protocol: number }
   | { t: "pending"; fingerprint: string }
-  | { t: "welcome"; host: string; api_token: string; heartbeat_s: number }
+  | { t: "welcome"; host: string; heartbeat_s: number }
   | { t: "assign"; attempt: number; spec: JobSpec }
   | { t: "cancel"; attempt: number; reason: string }
   | { t: "ack"; attempt: number };

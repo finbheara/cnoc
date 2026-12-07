@@ -19,6 +19,8 @@ import {
 } from "node:fs";
 import { arch, cpus, freemem, homedir, loadavg, platform, totalmem } from "node:os";
 import { join, resolve } from "node:path";
+import { sealRun } from "../auth/provenance";
+import { requestTarget, signHeaders } from "../auth/sign";
 import { type Adapter, parseAdapter } from "../jobfile";
 import type { AttemptEnd, ClientMsg, Measured, Resources, ServerMsg } from "../protocol";
 import { PROTOCOL } from "../protocol";
@@ -78,7 +80,6 @@ export class CnocClient {
   private ws: WebSocket | null = null;
   private connected = false;
   private stopped = false;
-  private apiToken: string | null = null;
   private retryMs = 500;
   private timers = new Set<Timer>();
   private heartbeat: Timer | null = null;
@@ -301,7 +302,6 @@ export class CnocClient {
         this.retryMs = 300_000;
       } else if (this.connected) this.log("disconnected from server");
       this.connected = false;
-      this.apiToken = null;
       if (this.heartbeat) clearInterval(this.heartbeat);
       this.later(this.retryMs, () => this.connect());
       this.retryMs = Math.min(Math.max(this.retryMs, 500) * 2, 30_000);
@@ -344,7 +344,6 @@ export class CnocClient {
         }
       case "welcome":
         this.connected = true;
-        this.apiToken = msg.api_token;
         this.retryMs = 500;
         this.updater.clear();
         this.log(`connected as ${msg.host}`);
@@ -469,11 +468,12 @@ export class CnocClient {
         }),
       )
       .then((end) => {
+        const recorded: AttemptEnd = { ...end, ...this.seal(state, end) };
         this.runners.delete(state.attempt);
-        this.outbox.push(end);
+        this.outbox.push(recorded);
         this.save();
         this.log(`attempt ${end.attempt} ${end.outcome}${end.reason ? ` (${end.reason})` : ""}`);
-        this.send({ t: "ended", ...end });
+        this.send({ t: "ended", ...recorded });
       });
   }
 
@@ -514,16 +514,47 @@ export class CnocClient {
       return Response.json({ ok: true, recorded: Boolean(usage) });
     }
     if (url.pathname.startsWith("/v1/")) {
-      // A job may talk to the server (to submit follow-up jobs, say) without holding any credential of its own.
-      if (!this.connected || !this.apiToken)
-        return Response.json({ error: "client is not connected to the server" }, { status: 503 });
-      const headers = new Headers(req.headers);
-      headers.set("authorization", `Bearer ${this.apiToken}`);
-      headers.delete("host");
-      const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
-      return fetch(`${this.opts.config.server}${url.pathname}${url.search}`, { method: req.method, headers, body });
+      // A job may talk to the server (to submit follow-up jobs, say) without a server credential of its own.
+      // The host signs the forwarded request with the same key it used to enroll.
+      if (!this.connected) return Response.json({ error: "client is not connected to the server" }, { status: 503 });
+      const body =
+        req.method === "GET" || req.method === "HEAD" ? new Uint8Array() : new Uint8Array(await req.arrayBuffer());
+      const dest = new URL(`${url.pathname}${url.search}`, this.opts.config.server);
+      const headers = new Headers(
+        signHeaders({
+          method: req.method,
+          target: requestTarget(dest),
+          body,
+          keyId: `host:${this.opts.config.name}`,
+          privateKey: this.key,
+        }),
+      );
+      const ct = req.headers.get("content-type");
+      if (ct) headers.set("content-type", ct);
+      return fetch(dest, { method: req.method, headers, body: body.byteLength > 0 ? body : undefined });
     }
     return Response.json({ error: "no such route" }, { status: 404 });
+  }
+
+  /** Sign the attempt's outcome and the hashes of what the host actually produced. */
+  private seal(state: AttemptState, end: AttemptEnd): { run: string; run_sig: string } {
+    const logs: Array<{ stage: number; bytes: Uint8Array }> = [];
+    for (let stage = 1; stage <= state.spec.stages.length; stage++) {
+      const file = join(this.opts.stateDir, "logs", `${state.attempt}-${stage}.log`);
+      if (!existsSync(file)) continue;
+      logs.push({ stage, bytes: readFileSync(file) });
+    }
+    return sealRun(this.key, {
+      attempt: end.attempt,
+      job: state.spec.id,
+      host: this.opts.config.name,
+      outcome: end.outcome,
+      reason: end.reason ?? "",
+      started_at: state.started_at ?? null,
+      ended_at: Date.now(),
+      results: end.results,
+      logs,
+    });
   }
 }
 

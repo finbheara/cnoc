@@ -5,11 +5,14 @@ import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { specTempDir } from "../scripts/testkit";
+import { describeAttempt } from "../src/auth/provenance";
+import { requestTarget, signHeaders } from "../src/auth/sign";
 import { type ClientConfig, CnocClient } from "../src/client/client";
 import { Tmux } from "../src/client/tmux";
 import type { ChangeEvent } from "../src/protocol";
 import { CnocServer, type HostInfo, type JobInfo } from "../src/server/server";
 import type { AttemptRow, TemplateRow } from "../src/server/store";
+import { authedFetch, testCreds } from "./credentials";
 
 // Every test here starts real tmux sessions and waits for a client and a server to agree about them,
 // so one test legitimately takes seconds. Each wait inside a test polls a condition (see `until`).
@@ -19,6 +22,7 @@ setDefaultTimeout(E2E_TEST_TIMEOUT_MS);
 const POLL_MS = 50;
 
 const root = specTempDir("cnoc-e2e-");
+const creds = testCreds(root);
 const project = join(root, "proj");
 const socket = `cnoc-test-${process.pid}`;
 const quiet = () => {};
@@ -75,11 +79,7 @@ interface Res {
 }
 
 async function api(method: string, path: string, body?: unknown, srv: CnocServer = server): Promise<Res> {
-  const res = await fetch(`${srv.url}${path}`, {
-    method,
-    headers: { authorization: `Bearer ${srv.adminToken}`, "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  const res = await authedFetch(srv.url, method, path, body, creds.admin);
   return { status: res.status, ...((await res.json()) as object) } as Res;
 }
 
@@ -122,6 +122,7 @@ beforeAll(async () => {
   server = await new CnocServer({
     dataDir: join(root, "data"),
     port: 0,
+    trustDir: creds.trustDir,
     openEnrollment: true,
     log: quiet,
     declineBackoffS: 1,
@@ -263,7 +264,13 @@ test("a restarted client picks its running session back up", async () => {
 
 test("work finished while the server was down is reported when it returns", async () => {
   const dir = join(root, "data-restart");
-  let srv = await new CnocServer({ dataDir: dir, port: 0, openEnrollment: true, log: quiet }).start();
+  let srv = await new CnocServer({
+    dataDir: dir,
+    port: 0,
+    trustDir: creds.trustDir,
+    openEnrollment: true,
+    log: quiet,
+  }).start();
   const port = srv.port;
   const beta = await new CnocClient({
     config: { server: srv.url, name: "beta", projects: { proj: project } },
@@ -285,7 +292,13 @@ test("work finished while the server was down is reported when it returns", asyn
     await reaches(j, "running", srv);
     await srv.stop();
     await until("the session to finish with no server", () => beta.running.length === 0, 10_000);
-    srv = await new CnocServer({ dataDir: dir, port, openEnrollment: true, log: quiet }).start();
+    srv = await new CnocServer({
+      dataDir: dir,
+      port,
+      trustDir: creds.trustDir,
+      openEnrollment: true,
+      log: quiet,
+    }).start();
     const done = await reaches(j, "done", srv);
     expect(done.result).toEqual([{ status: "done", summary: "finished-offline" }]);
     // And the queue moves again once the server is back.
@@ -308,7 +321,12 @@ test("a host that lost a session while away is reconciled", async () => {
 });
 
 test("an unknown host waits for approval", async () => {
-  const strict = await new CnocServer({ dataDir: join(root, "data-strict"), port: 0, log: quiet }).start();
+  const strict = await new CnocServer({
+    dataDir: join(root, "data-strict"),
+    port: 0,
+    trustDir: creds.trustDir,
+    log: quiet,
+  }).start();
   const gamma = await new CnocClient({
     config: { server: strict.url, name: "gamma", projects: {} },
     stateDir: join(root, "state-gamma"),
@@ -401,8 +419,15 @@ test("a webhook subscriber receives signed events in order", async () => {
 test("the event stream replays from a sequence number and then follows", async () => {
   const from = (await api("GET", "/v1/jobs")).as_of;
   const ctl = new AbortController();
-  const res = await fetch(`${server.url}/v1/events/stream?after=${from}`, {
-    headers: { authorization: `Bearer ${server.adminToken}` },
+  const streamUrl = new URL(`/v1/events/stream?after=${from}`, server.url);
+  const res = await fetch(streamUrl, {
+    headers: signHeaders({
+      method: "GET",
+      target: requestTarget(streamUrl),
+      body: new Uint8Array(),
+      keyId: creds.admin.id,
+      privateKey: creds.admin.key,
+    }),
     signal: ctl.signal,
   });
   const j = id("streamed");
@@ -474,6 +499,7 @@ test("a custom placement policy is loaded from a file", async () => {
   const srv = await new CnocServer({
     dataDir: join(root, "data-policy"),
     port: 0,
+    trustDir: creds.trustDir,
     openEnrollment: true,
     log: quiet,
     policy: file,
@@ -497,10 +523,23 @@ test("a custom placement policy is loaded from a file", async () => {
   }
 });
 
-test("requests without a valid token are refused", async () => {
+test("requests without a valid signature are refused", async () => {
   const res = await fetch(`${server.url}/v1/jobs`, { headers: { authorization: "Bearer nope" } });
   expect(res.status).toBe(401);
   expect((await fetch(`${server.url}/v1/health`)).status).toBe(200);
+});
+
+test("a finished attempt carries a host signature", async () => {
+  const j = id("signed");
+  await submit(job(j, "true"));
+  await reaches(j, "done");
+  const view = await api("GET", `/v1/job?id=${encodeURIComponent(j)}`);
+  const attempt = view.attempts.find((a) => a.state === "ended");
+  if (!attempt?.provenance || !attempt.provenance_sig) throw new Error(`${j} has no host signature`);
+  const host = (await api("GET", "/v1/hosts")).hosts.find((h) => h.name === attempt.host);
+  if (!host) throw new Error(`no host ${attempt.host}`);
+  expect(describeAttempt(attempt, host.pubkey).ok).toBe(true);
+  expect(describeAttempt({ ...attempt, provenance: `${attempt.provenance} ` }, host.pubkey).ok).toBe(false);
 });
 
 test("a template runs again and again, with arguments, pinned to a host", async () => {

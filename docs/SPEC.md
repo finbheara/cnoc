@@ -214,14 +214,14 @@ One WebSocket per host, JSON messages, opened by the client at `/v1/client`.
 | server → client | `challenge` | A nonce, the server's version and protocol number. |
 | client → server | `hello` | Host name, public key, signature over the nonce, its version. On another version, an `update` note saying what it is doing about it. |
 | server → client | `pending` | The key is not approved yet. The connection closes. |
-| server → client | `welcome` | Accepted. Carries a short-lived API token and the heartbeat interval. |
+| server → client | `welcome` | Accepted. Carries the heartbeat interval. |
 | client → server | `sync` | The full view: capacity, features, running attempts, finished-but-unacknowledged attempts. |
 | client → server | `status` | Heartbeat: measured load, reserved counts, running attempts. |
 | server → client | `assign` | An attempt and its job. |
 | client → server | `decline` | The host will not run it, with a reason. |
 | client → server | `started` | The first session exists. |
 | client → server | `progress` | A note from the harness. |
-| client → server | `ended` | Outcome, reason and per-stage results, each with its optional `handoff` and `usage` (§5). |
+| client → server | `ended` | Outcome, reason, per-stage results (each with its optional `handoff` and `usage`, §5), and the host's signature over the run record (§8.3). |
 | server → client | `ack` | The `ended` was recorded. |
 | server → client | `cancel` | Stop this attempt. |
 
@@ -263,29 +263,59 @@ State is reconciled, not assumed. Both sides can restart at any time.
 
 ### 8.3 Identity
 
-- A client generates an Ed25519 key on first start. Its fingerprint is shown in `cnoc hosts`.
+- A client generates an Ed25519 key on first start (`host.key`, PKCS8 PEM, mode 0600). Its fingerprint is shown in `cnoc hosts`. The same key signs the WebSocket hello, the host's HTTP calls and the run record below.
 - An unknown key is recorded as `pending` until an admin approves it, unless the server runs with open enrollment.
 - A host name is bound to the first key that claimed it.
 - One state directory serves one client process. A second connection under the same identity replaces the first, and the replaced client backs off.
+- There is no API token. `welcome` carries the heartbeat interval only. A job talks to the server through the client's local socket; the client signs the forwarded call with the host key. The attempt token on that socket is checked by the client and is not a server credential.
+- When an attempt finishes, the host signs a run record and sends it on `ended`. The bytes are one JSON object with `v` 1: attempt, job, host, outcome, reason, the host's start and end times, and the sha256 of the stage results and of the scrollback the host saved. The server checks the signature against the enrolled public key, and that the record matches the attempt and the results, before it stores the record and the signature. It does not have the scrollback, so the log hash is the host's word, covered by the signature. An open attempt whose signature does not verify is not recorded and not acknowledged. `cnoc verify ID` checks the stored signature again. A restart of the server, or an attempt the server itself closed (`abandoned`, `lost-by-host`), has no host signature.
 
 ## 9. HTTP API
 
-Bearer token on every call except health. The admin token may do everything. A host's API token may submit, read, cancel and requeue.
+Every call except `GET /v1/health` and the WebSocket upgrade is signed with Ed25519. There is no bearer token. The signed bytes, with no trailing newline, are:
+
+```
+CNOC-HTTP/1
+METHOD
+/path?query
+<unix seconds>
+<nonce>
+<sha256 hex of the raw body>
+```
+
+The path and query are the request target as sent. Query order is part of the signature. An empty body hashes the empty string. The headers are `X-Cnoc-Key`, `X-Cnoc-Ts`, `X-Cnoc-Nonce` and `X-Cnoc-Sig` (base64). The server accepts a timestamp within 300 seconds of its clock, inclusive, and rejects a nonce it has already seen for that key. The same nonce from a different key is a different request. The nonce cache is in memory, holds 10,000 entries, and is forgotten when the process restarts, so a restart can replay a request until its own timestamp expires. A signature that does not verify is refused before the nonce is stored. When the cache is full of unexpired nonces, new requests are refused rather than forgetting one that could still be replayed.
+
+`X-Cnoc-Key` is the key id. For a person it is the file name of a public key. For a host it is `host:<name>`, checked with the public key stored at enrollment. A pending or unknown host is refused as an unknown key.
+
+Admin and submitter public keys live in a checkout of the private config repository, one PEM or base64 SPKI key per file:
+
+```
+trust/keys/admin/<id>.pub
+trust/keys/submitter/<id>.pub
+```
+
+The server's `trustDir` is that checkout, or the `trust/keys` directory itself. Keys are read at start, on SIGHUP, and when a listed file's mtime or size changes, which the next request notices. A file that is not a usable public key is skipped and logged. The same id twice refuses to start; a later reload that finds a duplicate keeps the set already loaded. The server does not fetch the repository. The changelog actor is `admin:<id>`, `submitter:<id>` or `host:<name>`.
+
+| Role | May |
+|---|---|
+| admin | Every call. |
+| submitter | Reads, and `POST /v1/template/run`. Not a raw submit, cancel, requeue, priority, template add or remove, approve, drain, abandon or subscriptions. |
+| host | Submit, read, cancel, requeue, priority and template run. Not the admin calls. |
 
 | Call | Purpose |
 |---|---|
-| `POST /v1/jobs` | Submit. Body is one Jobfile as text, or `{ "jobs": [text...], "overrides"?: { on, priority, begin } }` as an atomic batch. |
+| `POST /v1/jobs` | Admin or host. Submit. Body is one Jobfile as text, or `{ "jobs": [text...], "overrides"?: { on, priority, begin } }` as an atomic batch. |
 | `GET /v1/jobs` | Non-terminal jobs. `?all=1`, `?state=a,b`, `?project=`. |
 | `GET /v1/job?id=` | One job with its text and attempts. Each stage in `result` may carry `handoff` and `usage` (§5). |
-| `POST /v1/job/cancel?id=` | Cancel. Immediate before start; a request to the host after. |
-| `POST /v1/job/requeue?id=` | Run a failed or cancelled job again. |
+| `POST /v1/job/cancel?id=` | Admin or host. Cancel. Immediate before start; a request to the host after. |
+| `POST /v1/job/requeue?id=` | Admin or host. Run a failed or cancelled job again. |
 | `POST /v1/job/abandon?id=` | Admin. Give up on a running job whose host is offline. |
-| `POST /v1/job/priority?id=&value=` | Change the priority of a job that has not been dispatched. |
+| `POST /v1/job/priority?id=&value=` | Admin or host. Change the priority of a job that has not been dispatched. |
 | `GET /v1/templates` | Templates, without their text. |
 | `POST /v1/templates` | Admin. Add or replace: `{ "text", "source"? }`. |
 | `GET /v1/template?ref=` | One template with its text. `ref` is a number, a name or a source path. |
 | `DELETE /v1/template?ref=` | Admin. Remove. Jobs it started are unaffected. |
-| `POST /v1/template/run?ref=` | Start a job: `{ "set"?: { NAME: value }, "overrides"?, "key"?: string, "keyed"?: boolean }`. A `key` of null is the same as none. `keyed: true` refuses (400) a run that has no key from the request or the template; a key whose id belongs to a job the template did not start is refused with 409. Answers `{ job, template, created, state, seq }`; `created` is false when a keyed run's job already existed, and `state` is the job's state. |
+| `POST /v1/template/run?ref=` | Admin, submitter or host. Start a job: `{ "set"?: { NAME: value }, "overrides"?, "key"?: string, "keyed"?: boolean }`. A `key` of null is the same as none. `keyed: true` refuses (400) a run that has no key from the request or the template; a key whose id belongs to a job the template did not start is refused with 409. Answers `{ job, template, created, state, seq }`; `created` is false when a keyed run's job already existed, and `state` is the job's state. |
 | `GET /v1/hosts` | The server's `version`, and hosts with capacity, reserved counts, load, running attempts, the version each last connected with, and `mismatch` (version, note, time) for a host last refused for its version. |
 | `POST /v1/host/approve?name=` | Admin. Approve a pending key. |
 | `POST /v1/host/drain?name=&on=1\|0` | Admin. Stop or resume placing work on a host. |
@@ -293,7 +323,7 @@ Bearer token on every call except health. The admin token may do everything. A h
 | `GET /v1/events?after=&limit=&wait=` | A page of the changelog; `wait` long-polls up to 60 seconds. |
 | `GET /v1/events/stream?after=` | Server-sent events. `Last-Event-ID` also resumes. |
 | `POST`, `GET`, `DELETE /v1/subscriptions` | Admin. Webhooks. |
-| `GET /v1/health` | Version, protocol and `features` (`keyed-runs`), no token. |
+| `GET /v1/health` | Version, protocol and `features` (`keyed-runs`). No signature. |
 
 Every mutation returns the changelog sequence it reached. Every read returns `as_of`.
 
@@ -330,9 +360,10 @@ Specified but not built:
 
 ## 12. Security
 
-- Whoever can submit a job can run a prompt on a host with that host's credentials. Guard the admin token, and guard the main branch of any ingested repository equally.
-- The server speaks plain HTTP. Run it behind TLS or on a private network.
-- The local socket is readable only by the client's user. A job's token is valid for that attempt only.
+- Whoever can submit a job can run a prompt on a host with that host's credentials. Guard admin keys, and guard the main branch of any ingested repository equally. A submitter key can start only a template an admin has saved.
+- The server speaks plain HTTP. A signature does not hide the body. Run it behind TLS or on a private network.
+- The local socket is readable only by the client's user. A job's attempt token is valid for that attempt only, and only on that socket.
+- `cnoc verify` uses the host public key the server stored at enrollment. Those keys are not yet pinned in the config repository.
 - `ENV` is stored in the job text. Do not put secrets in it.
 
 ## 13. Decisions and why
@@ -351,7 +382,7 @@ Specified but not built:
 
 `cnoc feed [--every DURATION] [--max N] [--dry-run] -- COMMAND [ARGS...]` is a client of the HTTP API. The server knows nothing about it.
 
-- COMMAND is executed directly, without a shell, as the leader of a new process group, with an environment that lacks `CNOC_TOKEN` and `CNOC_SOCK`. It has two minutes, 10,000 lines and 16 MiB of standard output; only the end of its standard error is kept, for the log. On expiry or overflow the process group is sent SIGTERM, then SIGKILL after a grace period, and if the output pipes are still open a second later (held by a descendant that left the group) the reads are abandoned. When the command exits, anything still alive in its group is stopped the same way.
+- COMMAND is executed directly, without a shell, as the leader of a new process group, with an environment that lacks `CNOC_KEY`, `CNOC_KEY_ID`, `CNOC_TOKEN` and `CNOC_SOCK`. It has two minutes, 10,000 lines and 16 MiB of standard output; only the end of its standard error is kept, for the log. On expiry or overflow the process group is sent SIGTERM, then SIGKILL after a grace period, and if the output pipes are still open a second later (held by a descendant that left the group) the reads are abandoned. When the command exits, anything still alive in its group is stopped the same way.
 - Its standard output is JSON lines, one template run each: `{ "template", "key"?, "set"?, "priority"?, "on"?, "begin"? }`. `template` is a name or a number; `set` maps ARG names to strings or to integers that JSON carries exactly (other numbers are refused, so a key cannot change by rounding); the last three are the overrides of §3.4. A null field is the same as an absent one. The key rules are those of §3.5; the server checks them. Blank lines are skipped. A line that is not a JSON object, or has an unknown or ill-typed field, is reported with its line number and skipped.
 - Each valid line is sent to `POST /v1/template/run` with `keyed: true`, so the server refuses a run for which neither the line nor the template gives a key. A key that exists answers `created: false` and creates nothing. Offering the whole backlog every pass is therefore safe, and the feeder holds no state.
 - A command that exits non-zero, is killed, times out or prints too much submits nothing from that pass.
@@ -359,7 +390,7 @@ Specified but not built:
 - On every pass with something to offer, before submitting, the feeder reads `GET /v1/health` and refuses to submit anything unless `features` lists `keyed-runs`: an older server would make a new numbered job of every run, and a restarted feeder would make another each time. Asking every pass means a server replaced by an older one under a running feeder gets no job from it. A run answer without `created` is treated the same way, as a second check.
 - A run request that is stopped or times out after it was sent is logged with its line, template and key as one whose job may have been created.
 - A run the server refuses (400, 404, 409, 422) is reported with its line number and the pass goes on. 401 or 403 ends the feeder. Any other failure (no connection, a server error, a malformed answer, no answer within 30 seconds) ends the pass.
-- The feeder exits 78 (`EX_CONFIG`) when the server lacks keyed runs or refuses the token, with or without `--every`, so that a service manager can be told not to restart it.
+- The feeder exits 78 (`EX_CONFIG`) when the server lacks keyed runs or refuses the credentials, with or without `--every`, so that a service manager can be told not to restart it.
 - A stop signal ends the command or the request in flight and sends no further lines; a second one exits at once.
 - Without `--every`: one pass, exit 1 if the command failed or any line was rejected. With it: passes start `DURATION` apart and never overlap; failures are logged and the loop goes on.
 - Output: one line per job created, one summary per pass (created, already there, rejected, held back). `--dry-run` runs the command and prints the runs it would offer, without contacting the server.

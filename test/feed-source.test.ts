@@ -84,16 +84,29 @@ test("only the end of a long stderr is kept", async () => {
   expect(r.stderr.endsWith("warning 1999\n")).toBe(true);
 });
 
-test("the source does not see the feeder's token or job socket", async () => {
-  const before = { token: process.env.CNOC_TOKEN, sock: process.env.CNOC_SOCK };
+test("the source does not see the feeder's key or job socket", async () => {
+  const before = {
+    token: process.env.CNOC_TOKEN,
+    key: process.env.CNOC_KEY,
+    id: process.env.CNOC_KEY_ID,
+    sock: process.env.CNOC_SOCK,
+  };
   process.env.CNOC_TOKEN = "secret-token";
+  process.env.CNOC_KEY = "/nowhere.key";
+  process.env.CNOC_KEY_ID = "secret-id";
   process.env.CNOC_SOCK = "/nowhere.sock";
   try {
-    const r = await runSource(["sh", "-c", 'echo "${CNOC_TOKEN:-none} ${CNOC_SOCK:-none} ${HOME:+home}"']);
-    expect(r.stdout).toBe("none none home\n");
+    const r = await runSource([
+      "sh",
+      "-c",
+      'echo "${CNOC_TOKEN:-none} ${CNOC_KEY:-none} ${CNOC_KEY_ID:-none} ${CNOC_SOCK:-none} ${HOME:+home}"',
+    ]);
+    expect(r.stdout).toBe("none none none none home\n");
   } finally {
     for (const [k, v] of [
       ["CNOC_TOKEN", before.token],
+      ["CNOC_KEY", before.key],
+      ["CNOC_KEY_ID", before.id],
       ["CNOC_SOCK", before.sock],
     ] as const)
       if (v === undefined) delete process.env[k];

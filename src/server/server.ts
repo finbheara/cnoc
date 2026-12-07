@@ -4,9 +4,12 @@
  * they are running and report when it is back.
  */
 import { createHash, createHmac, createPublicKey, randomBytes, verify } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Server as BunServer, ServerWebSocket } from "bun";
+import { HttpAuth } from "../auth/http";
+import { verifyRun } from "../auth/provenance";
+import { refuse } from "../auth/roles";
 import type {
   ChangeEvent,
   ClientMsg,
@@ -32,6 +35,11 @@ export interface ServerOptions {
   pools?: Resources;
   /** Path to a module whose default export is a Partial<Policy>. */
   policy?: string;
+  /**
+   * Checkout of the config repo, or its `trust/keys` directory. Admin and submitter
+   * public keys are loaded from there. Unset: no such keys, hosts only.
+   */
+  trustDir?: string;
   starveAfterS?: number;
   declineBackoffS?: number;
   version?: string;
@@ -42,8 +50,6 @@ interface Conn {
   nonce: string;
   host: string | null;
 }
-
-type Role = "admin" | "host";
 
 /** A job as the HTTP API reports it. */
 export interface JobInfo {
@@ -98,11 +104,10 @@ export function fingerprint(pubkey: string): string {
 
 export class CnocServer {
   readonly store: Store;
-  readonly adminToken: string;
+  readonly auth: HttpAuth;
   readonly version: string;
   private http: BunServer<Conn> | null = null;
   private online = new Map<string, ServerWebSocket<Conn>>();
-  private hostTokens = new Map<string, string>();
   private backoff = new Map<string, number>();
   private pending: Record<string, string> = {};
   /** Hosts whose last contact was refused for their version. In memory: a restart starts over. */
@@ -121,9 +126,18 @@ export class CnocServer {
     // Either one strands every client: say so where whoever started the server will look.
     const problem = opts.version === undefined ? runningVersionProblem() : null;
     if (problem) this.log(`WARNING: ${problem}`);
-    const tokenFile = join(opts.dataDir, "admin.token");
-    if (!existsSync(tokenFile)) writeFileSync(tokenFile, `${randomBytes(24).toString("base64url")}\n`, { mode: 0o600 });
-    this.adminToken = readFileSync(tokenFile, "utf8").trim();
+    this.auth = new HttpAuth({
+      trustDir: opts.trustDir ?? null,
+      log: (l) => this.log(l),
+      hostKey: (name) => this.store.host(name),
+    });
+  }
+
+  /** Re-read the trust dir. A bad tree keeps the keys already loaded. */
+  reloadTrust(): void {
+    if (!this.auth.reload()) return;
+    const n = this.auth.counts();
+    this.log(`trust reloaded: ${n.admin} admin, ${n.submitter} submitter`);
   }
 
   get port(): number {
@@ -164,6 +178,9 @@ export class CnocServer {
     this.store.onEvent(() => this.kick());
     this.timers.push(setInterval(() => this.kick(), SCHEDULE_TICK_MS));
     this.kick();
+    const n = this.auth.counts();
+    if (!this.auth.root) this.log("WARNING: no trust dir; no admin or submitter keys");
+    this.log(`trust ${this.auth.root ?? "(none)"}: ${n.admin} admin, ${n.submitter} submitter`);
     return this;
   }
 
@@ -312,12 +329,23 @@ export class CnocServer {
           });
         return;
       }
-      case "ended":
-        this.store.ended(msg, host);
-        {
+      case "ended": {
+        const known = this.store.attempt(msg.attempt);
+        // Not this host's attempt: nothing to attest. Drop it the way a late report always was.
+        if (!known || known.host !== host) {
+          this.store.ended(msg, host);
           this.send(ws, { t: "ack", attempt: msg.attempt });
           return;
         }
+        const checked = verifyRun(this.store.host(host)?.pubkey ?? "", host, known.job, msg);
+        if (!checked.ok) {
+          this.log(`provenance rejected from ${host} for attempt ${msg.attempt}: ${checked.reason}`);
+          return;
+        }
+        this.store.ended(msg, host, { payload: checked.payload, sig: checked.sig });
+        this.send(ws, { t: "ack", attempt: msg.attempt });
+        return;
+      }
     }
   }
 
@@ -365,9 +393,7 @@ export class CnocServer {
     this.online.get(msg.name)?.close(4001, "replaced by a newer connection");
     ws.data.host = msg.name;
     this.online.set(msg.name, ws);
-    const token = randomBytes(24).toString("base64url");
-    this.hostTokens.set(token, msg.name);
-    this.send(ws, { t: "welcome", host: msg.name, api_token: token, heartbeat_s: 10 });
+    this.send(ws, { t: "welcome", host: msg.name, heartbeat_s: 10 });
   }
 
   /** Reconciles the server's view of a host with what the host says it is running. */
@@ -394,7 +420,6 @@ export class CnocServer {
     const host = ws.data.host;
     if (!host || this.online.get(host) !== ws) return;
     this.online.delete(host);
-    for (const [token, name] of this.hostTokens) if (name === host) this.hostTokens.delete(token);
     if (!this.http) return;
     // Work the host never started goes back to the queue. Work it started stays with it.
     for (const a of this.store.openAttempts(host))
@@ -437,14 +462,6 @@ export class CnocServer {
 
   // ---- HTTP ----------------------------------------------------------------
 
-  private role(req: Request): { role: Role; actor: string } | null {
-    const token = req.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
-    if (!token) return null;
-    if (token === this.adminToken) return { role: "admin", actor: "admin" };
-    const host = this.hostTokens.get(token);
-    return host ? { role: "host", actor: `host:${host}` } : null;
-  }
-
   private jobView(id: string): JobInfo | null {
     const j = this.store.job(id);
     if (!j) return null;
@@ -482,8 +499,8 @@ export class CnocServer {
     }));
   }
 
-  private async fetch(req: Request, server: BunServer<Conn>): Promise<Response | undefined> {
-    const url = new URL(req.url);
+  private async fetch(incoming: Request, server: BunServer<Conn>): Promise<Response | undefined> {
+    const url = new URL(incoming.url);
     const path = url.pathname;
     const q = url.searchParams;
     const J = (body: unknown, status = 200) => Response.json(body, { status });
@@ -491,21 +508,20 @@ export class CnocServer {
       if (path === "/v1/health")
         return J({ ok: true, version: this.version, protocol: PROTOCOL, features: ["keyed-runs"] });
       if (path === "/v1/client") {
-        if (server.upgrade(req, { data: { nonce: randomBytes(16).toString("base64url"), host: null } }))
+        if (server.upgrade(incoming, { data: { nonce: randomBytes(16).toString("base64url"), host: null } }))
           return undefined;
         return J({ error: "expected a websocket upgrade" }, 400);
       }
-      const who = this.role(req);
-      if (!who) return J({ error: "unauthorized" }, 401);
-      const admin = () => {
-        if (who.role !== "admin") throw new SubmitError("admin token required", 403);
-      };
+      const opened = await this.auth.open(incoming);
+      const req = opened.request;
+      const who = opened.principal;
       const id = () => {
         const v = q.get("id");
         if (!v) throw new SubmitError("missing ?id=");
         return v;
       };
       const route = `${req.method} ${path}`;
+      refuse(who.role, route);
       switch (route) {
         case "POST /v1/jobs": {
           const ct = req.headers.get("content-type") ?? "";
@@ -558,7 +574,6 @@ export class CnocServer {
         case "GET /v1/templates":
           return J({ templates: this.store.templates().map((t) => ({ ...t, body: undefined })) });
         case "POST /v1/templates": {
-          admin();
           const b = (await req.json()) as { text?: string; source?: string };
           if (typeof b.text !== "string") throw new SubmitError("expected { text, source? }");
           return J({ ...this.store.templateAdd(b.text, b.source ?? null, who.actor), seq: this.store.seq() });
@@ -569,7 +584,6 @@ export class CnocServer {
           return J({ template: t });
         }
         case "DELETE /v1/template":
-          admin();
           return J({
             template: {
               ...this.store.templateRemove(q.get("ref") ?? "", q.get("path") ?? undefined, who.actor),
@@ -601,7 +615,6 @@ export class CnocServer {
         case "POST /v1/job/abandon": {
           // Gives up on a running attempt whose host is unreachable. The session may still
           // be alive there; if the host returns it is told to stop.
-          admin();
           const a = this.store.openAttempt(id());
           if (!a) throw new SubmitError("job has no open attempt", 409);
           if (this.online.has(a.host)) throw new SubmitError(`host ${a.host} is online; cancel the job instead`, 409);
@@ -611,10 +624,8 @@ export class CnocServer {
         case "GET /v1/hosts":
           return J({ as_of: this.store.seq(), version: this.version, hosts: this.hostsView() });
         case "POST /v1/host/approve":
-          admin();
           return J({ host: this.store.approve(q.get("name") ?? "", who.actor) });
         case "POST /v1/host/drain":
-          admin();
           return J({ host: this.store.drain(q.get("name") ?? "", q.get("on") !== "0", who.actor) });
         case "GET /v1/state":
           return J({
@@ -651,10 +662,8 @@ export class CnocServer {
         case "GET /v1/events/stream":
           return this.stream(Number(q.get("after") ?? req.headers.get("last-event-id") ?? 0));
         case "GET /v1/subscriptions":
-          admin();
           return J({ subscriptions: this.store.subscriptions().map((s) => ({ ...s, secret: undefined })) });
         case "POST /v1/subscriptions": {
-          admin();
           const b = (await req.json()) as { url?: string; types?: string[]; secret?: string; after?: number };
           if (!b.url || !/^https?:\/\//.test(b.url)) throw new SubmitError("url is required");
           const secret = b.secret ?? randomBytes(24).toString("base64url");
@@ -662,14 +671,13 @@ export class CnocServer {
           return J({ subscription: sub });
         }
         case "DELETE /v1/subscriptions":
-          admin();
           this.store.unsubscribe(Number(id()));
           return J({ ok: true });
       }
       return J({ error: `no route: ${route}` }, 404);
     } catch (e) {
       if (e instanceof SubmitError) return J({ error: e.message }, e.status);
-      this.log(`error on ${req.method} ${path}: ${(e as Error).stack ?? e}`);
+      this.log(`error on ${incoming.method} ${path}: ${(e as Error).stack ?? e}`);
       return J({ error: "internal error" }, 500);
     }
   }

@@ -21,6 +21,8 @@ export interface AttemptState {
   reported: StageResult | null;
   /** The latest usage snapshot (`cnoc usage`) for the current stage. Absent in state saved by older clients. */
   usage?: Usage | null;
+  /** When the first session was created, epoch milliseconds. Absent until then. */
+  started_at?: number;
 }
 
 export interface RunnerDeps {
@@ -167,7 +169,10 @@ export class AttemptRunner {
           CNOC_STAGE: String(st.stage + 1),
         };
         await deps.tmux.newSession(session, cwd, env, cmd);
-        if (st.stage === 0) deps.onStarted(st.attempt);
+        if (st.stage === 0) {
+          st.started_at ??= Date.now();
+          deps.onStarted(st.attempt);
+        }
       } else {
         await this.terminal(session, step);
       }

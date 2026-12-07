@@ -221,7 +221,7 @@ git clone https://github.com/finbheara/cnoc && cd cnoc && bun install
 bun src/cli.ts server --host 0.0.0.0
 ```
 
-It prints where it wrote the admin token. Put TLS in front of it, or keep it on a private network; the server speaks plain HTTP. Keeping it running is up to you for now.
+Put TLS in front of it, or keep it on a private network; the server speaks plain HTTP and a signature does not hide the body. Set `trustDir` in the server config to a checkout of the config repository (or to its `trust/keys` directory) so admin and submitter keys load. `SIGHUP` re-reads them. Keeping the server running is up to you for now.
 
 ### Updates
 
@@ -238,10 +238,11 @@ Update the server and the clients follow. On the server: `git pull`, then restar
 
 **Each host:** run the [installer](#install-a-client). The client generates a key on first start and waits to be approved. The config it writes looks like [examples/client.json](examples/client.json).
 
-**Anywhere you administer from**, the `cnoc` command needs the server's address and admin token, either in the environment or in `~/.config/cnoc/cli.json` as `{ "url", "token" }`. Without the installer, `cnoc` is `bun /path/to/cnoc/src/cli.ts`.
+**Anywhere you administer from**, the `cnoc` command signs each request with an Ed25519 key. `cnoc keygen --role admin --id NAME` writes the private key (mode 0600) and prints the public key to commit as `trust/keys/admin/NAME.pub` in the config repository. `~/.config/cnoc/cli.json` is `{ "url", "key", "key_id" }`. `CNOC_URL`, `CNOC_KEY` and `CNOC_KEY_ID` override the file. Without the installer, `cnoc` is `bun /path/to/cnoc/src/cli.ts`.
 
 ```
-export CNOC_URL=http://controller.example:7878 CNOC_TOKEN=...
+cnoc keygen --role admin --id NAME
+export CNOC_URL=http://controller.example:7878 CNOC_KEY=~/.config/cnoc/NAME.key CNOC_KEY_ID=NAME
 cnoc hosts
 cnoc hosts approve workbox
 ```
@@ -309,10 +310,10 @@ cnoc feed --dry-run -- examples/feed-github-issues.sh example-org/myapp ready-fo
 - Without `--every` it makes one pass and exits, non-zero if the command failed or any line was rejected, which suits cron or a systemd timer. With `--every` it repeats, one pass at a time, and logs failures and carries on.
 - `--max N` (default 10) caps the new jobs a pass may create, so a source that suddenly lists a thousand items starts ten. Lines past the cap are not sent; while the source keeps listing them they are offered again on the next pass, and the first new ones in its order are created. A source that lists oldest first, as the example does, therefore works through the whole backlog; one that lists newest first can keep old items waiting while new ones arrive.
 - The command runs without a shell (use `sh -c '...'` if you need one), in its own process group. It has two minutes, 10,000 lines and 16 MiB of output. If it fails, times out or prints more, nothing from that pass is submitted, even lines it printed. On a timeout the process group gets SIGTERM, then SIGKILL; a descendant that started a session of its own is outside the group and is not stopped, but the feeder stops waiting for it. Anything still running in the group after the command exits is stopped too. A bad line is reported with its line number and the other lines still go.
-- The command does not get `CNOC_TOKEN` (or `CNOC_SOCK`); it has no access to the server. The feeder logs the command and its arguments when it starts, so do not pass secrets as arguments; give them to the command through its own environment or config.
+- The command does not get `CNOC_KEY`, `CNOC_KEY_ID` or `CNOC_SOCK`; it has no access to the server. The feeder logs the command and its arguments when it starts, so do not pass secrets as arguments; give them to the command through its own environment or config.
 - It prints a line per job it creates and one summary per pass, and nothing for items that already exist.
 - Each request has 30 seconds. One that is cut off is logged with its template and key as possibly created. SIGTERM or SIGINT stops the command or the request in flight and ends the feeder after that pass; a second one exits at once.
-- Exit status 78 means carrying on cannot help: the server does not do keyed runs (it says so in `/v1/health`, which the feeder asks on every pass before submitting anything), or it refuses the token. Tell the service manager not to restart on it.
+- Exit status 78 means carrying on cannot help: the server does not do keyed runs (it says so in `/v1/health`, which the feeder asks on every pass before submitting anything), or it refuses the credentials. Tell the service manager not to restart on it.
 - The feeder keeps no state. Removing the label stops an issue being offered but does not cancel its job. A job that failed stays failed: listing it again does nothing, and it runs again only when someone runs `cnoc requeue`.
 
 As a systemd user service:
