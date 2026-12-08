@@ -4,7 +4,7 @@ What exists, what does not, and the order to build the rest. The design is in [S
 
 ## Built and tested
 
-Tested means covered by `bun test`: 216 tests of cnoc itself (the count `bun test test/` prints), 41 of them end to end: 36 with a real server, real clients and real tmux sessions, and 5 that run `cnoc feed` as its own process against a real server or a stand-in for an older one. One more runs `install.sh` in a temporary `HOME` against a local repository, without a service. And 274 specs of the gate.
+Tested means covered by `bun test`: 217 tests of cnoc itself (the count `bun test test/` prints), 41 of them end to end: 36 with a real server, real clients and real tmux sessions, and 5 that run `cnoc feed` as its own process against a real server or a stand-in for an older one. One more runs `install.sh` in a temporary `HOME` against a local repository, without a service. And 274 specs of the gate.
 
 | Area | What works |
 |---|---|
@@ -64,12 +64,12 @@ Built:
 
 - **Signed HTTP.** Every request except health is Ed25519 over the method, the path and query, a timestamp, a nonce and the body hash. The server rejects a timestamp outside five minutes and a nonce it has already seen. There is no admin token and no host API token. `GET /v1/health` stays open. The attempt token on a host's local socket stays, and never reaches the server: the client signs the forward with the host key.
 - **Roles from a config checkout.** `trustDir` points at a checkout of the private config repository, or at its `trust/keys` directory. Public keys are `trust/keys/admin/<id>.pub` and `trust/keys/submitter/<id>.pub`. The tree is re-read on SIGHUP and when a file's mtime or size changes. An admin may do everything. A submitter may read and run a template. A host, signing with the key it enrolled with, may submit, read, cancel, requeue and set priority.
-- **Host-signed provenance.** A host signs the record of each attempt it finishes: job, host, times, outcome, and the hashes of the results and the scrollback. The server checks the signature before storing it. `cnoc verify` checks it again with the enrolled public key.
+- **Host-signed provenance.** A host signs the record of each attempt it finishes: job, host, times, outcome, and the hashes of the results and the scrollback. The server checks the signature before storing it. `cnoc verify` checks it again with the enrolled public key, or with a key given by `--pubkey` (a PEM or base64 SPKI file, or the key text).
 
 Not built:
 
 - **Hold and release.** A submitter's template run starts at once. Held jobs that a person releases are still to come.
-- **A directory repository** for host keys and version pins. Host keys are still approved with one command; only admin and submitter keys are files in the config repository. The version is still whatever the server runs. `cnoc verify` therefore trusts the public key the server stored at enrollment.
+- **A directory repository** for host keys and version pins. Host keys are still approved with one command; only admin and submitter keys are files in the config repository. The version is still whatever the server runs. Without `--pubkey`, `cnoc verify` trusts the public key the server stored at enrollment.
 - **Checkout roots.** A host does not yet pin project paths with `realpath` under an allowed root.
 - **Template-only intake for hosts.** A submitter cannot post a raw Jobfile. A host still can, including a job that uses the host's proxy.
 - **Signed changelog entries** and prompts encrypted to host keys. These matter only if the server is ever run by someone else.

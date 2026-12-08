@@ -268,7 +268,7 @@ State is reconciled, not assumed. Both sides can restart at any time.
 - A host name is bound to the first key that claimed it.
 - One state directory serves one client process. A second connection under the same identity replaces the first, and the replaced client backs off.
 - There is no API token. `welcome` carries the heartbeat interval only. A job talks to the server through the client's local socket; the client signs the forwarded call with the host key. The attempt token on that socket is checked by the client and is not a server credential.
-- When an attempt finishes, the host signs a run record and sends it on `ended`. The bytes are one JSON object with `v` 1: attempt, job, host, outcome, reason, the host's start and end times, and the sha256 of the stage results and of the scrollback the host saved. The server checks the signature against the enrolled public key, and that the record matches the attempt and the results, before it stores the record and the signature. It does not have the scrollback, so the log hash is the host's word, covered by the signature. An open attempt whose signature does not verify is not recorded and not acknowledged. `cnoc verify ID` checks the stored signature again. A restart of the server, or an attempt the server itself closed (`abandoned`, `lost-by-host`), has no host signature.
+- When an attempt finishes, the host signs a run record and sends it on `ended`. The bytes are one JSON object with `v` 1: attempt, job, host, outcome, reason, the host's start and end times, and the sha256 of the stage results and of the scrollback the host saved. The server checks the signature against the enrolled public key, and that the record matches the attempt and the results, before it stores the record and the signature. It does not have the scrollback, so the log hash is the host's word, covered by the signature. An open attempt whose signature does not verify is not recorded and not acknowledged. `cnoc verify ID` checks the stored signature again, using the host public key the server reports. `cnoc verify ID --pubkey KEY` checks it against a key you supply instead: `KEY` is a path to a PEM or base64 SPKI file (`~/` is expanded), or that key text itself. The same key is used for every attempt of the job. A restart of the server, or an attempt the server itself closed (`abandoned`, `lost-by-host`), has no host signature.
 
 ## 9. HTTP API
 
@@ -363,7 +363,7 @@ Specified but not built:
 - Whoever can submit a job can run a prompt on a host with that host's credentials. Guard admin keys, and guard the main branch of any ingested repository equally. A submitter key can start only a template an admin has saved.
 - The server speaks plain HTTP. A signature does not hide the body. Run it behind TLS or on a private network.
 - The local socket is readable only by the client's user. A job's attempt token is valid for that attempt only, and only on that socket.
-- `cnoc verify` uses the host public key the server stored at enrollment. Those keys are not yet pinned in the config repository.
+- `cnoc verify` uses the host public key the server stored at enrollment, unless `--pubkey` supplies another (a PEM or base64 SPKI file, or the key text). Host keys are not yet pinned in the config repository.
 - `ENV` is stored in the job text. Do not put secrets in it.
 
 ## 13. Decisions and why

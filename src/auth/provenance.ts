@@ -9,6 +9,9 @@
  * enrolled public key, and that the stored record still matches the attempt.
  */
 import { type KeyObject, createHash, sign } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { AttemptEnd } from "../protocol";
 import { loadPublicKey, verifyBytes } from "./sign";
 
@@ -129,6 +132,46 @@ export function verifyRun(pubkey: string, host: string, job: string, end: Attemp
   if (rec.results_sha256 !== resultsDigest(end.results))
     return { ok: false, reason: "results do not match the signed hash" };
   return { ok: true, payload: end.run, sig: end.run_sig };
+}
+
+/**
+ * The value of `cnoc verify --pubkey`. A path that exists is read (`~/` expanded); the
+ * file is PEM or base64 SPKI. Otherwise the value is the key text itself, which may
+ * contain slashes because base64 does. A missing path is an error, so a typo is not
+ * reported as a bad signature.
+ */
+export function readSuppliedPublicKey(spec: string): string {
+  const path = spec === "~" ? homedir() : spec.startsWith("~/") ? join(homedir(), spec.slice(2)) : spec;
+  if (isFile(path)) {
+    const text = readFileSync(path, "utf8");
+    try {
+      loadPublicKey(text);
+    } catch {
+      throw new Error(`${path} is not a public key`);
+    }
+    return text;
+  }
+  try {
+    loadPublicKey(spec);
+    return spec;
+  } catch {
+    const pathLike =
+      spec.startsWith("~") ||
+      spec.startsWith("/") ||
+      spec.startsWith("./") ||
+      spec.startsWith("../") ||
+      spec.endsWith(".pub") ||
+      spec.endsWith(".pem");
+    throw new Error(pathLike ? `no such public key file: ${spec}` : `not a public key: ${spec}`);
+  }
+}
+
+function isFile(path: string): boolean {
+  try {
+    return existsSync(path) && statSync(path).isFile();
+  } catch {
+    return false;
+  }
 }
 
 /** `cnoc verify`: the signature, then that the stored record still describes this attempt. */

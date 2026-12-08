@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { specTempDir } from "../scripts/testkit";
 import { KeyRing } from "../src/auth/keys";
 import { NonceCache } from "../src/auth/nonce";
-import { checkStored, sealRun, verifyRun } from "../src/auth/provenance";
+import { checkStored, readSuppliedPublicKey, sealRun, verifyRun } from "../src/auth/provenance";
 import {
   HEADER_SIG,
   bodyHash,
@@ -16,6 +16,7 @@ import {
   requestTarget,
   signHeaders,
   spkiBase64,
+  spkiPem,
   verifyBytes,
   withinSkew,
 } from "../src/auth/sign";
@@ -286,6 +287,83 @@ test("a host signature verifies, and a tampered record or result does not", () =
   expect(checkStored(sealed.run, sealed.run_sig, pub, attempt).ok).toBe(true);
   expect(checkStored(sealed.run, sealed.run_sig, pub, { ...attempt, outcome: "failed" }).ok).toBe(false);
   expect(checkStored(`${sealed.run} `, sealed.run_sig, pub, attempt).ok).toBe(false);
+});
+
+test("cnoc verify --pubkey checks the supplied key, and a wrong or tampered record fails", async () => {
+  const dir = join(root, "verify-cli");
+  const local = testCreds(dir, { admin: "verifier" });
+  const { privateKey } = generateKeyPairSync("ed25519");
+  const hostPem = spkiPem(privateKey);
+  const pubFile = join(dir, "host.pub");
+  const wrongFile = join(dir, "wrong.pub");
+  writeFileSync(pubFile, hostPem);
+  writeFileSync(wrongFile, spkiPem(generateKeyPairSync("ed25519").privateKey));
+  const srv = await new CnocServer({ dataDir: join(dir, "data"), port: 0, trustDir: dir, log: quiet }).start();
+  const cli = (args: string[]) => {
+    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), "verify", "prov/one", ...args], {
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: process.env.HOME ?? "",
+        CNOC_URL: srv.url,
+        CNOC_KEY: local.admin.file,
+        CNOC_KEY_ID: local.admin.id,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]).then(
+      ([out, err, code]) => ({ out, err, code }),
+    );
+  };
+  try {
+    srv.store.enroll("alpha", spkiBase64(privateKey), true);
+    srv.store.submit([job("prov/one")], "admin:verifier");
+    const att = srv.store.assign("prov/one", "alpha");
+    srv.store.started(att.id, "alpha");
+    const results = [{ status: "done" as const, summary: "ok" }];
+    const sealed = sealRun(privateKey, {
+      attempt: att.id,
+      job: "prov/one",
+      host: "alpha",
+      outcome: "done",
+      reason: "",
+      started_at: 1,
+      ended_at: 2,
+      results,
+      logs: [],
+    });
+    expect(
+      srv.store.ended({ attempt: att.id, outcome: "done", reason: null, results, ...sealed }, "alpha", {
+        payload: sealed.run,
+        sig: sealed.run_sig,
+      }),
+    ).toBe("ok");
+    expect(readSuppliedPublicKey(pubFile)).toContain("BEGIN PUBLIC KEY");
+    expect(readSuppliedPublicKey(hostPem)).toBe(hostPem);
+
+    const enrolled = await cli([]);
+    expect(enrolled.code).toBe(0);
+    expect(enrolled.out).toContain("signature ok");
+    expect(enrolled.out).not.toContain("supplied key");
+
+    const supplied = await cli(["--pubkey", pubFile]);
+    expect(supplied.code).toBe(0);
+    expect(supplied.out).toContain("signature ok (supplied key)");
+
+    const inline = await cli(["--pubkey", spkiBase64(privateKey)]);
+    expect(inline.code).toBe(0);
+
+    const wrong = await cli(["--pubkey", wrongFile]);
+    expect(wrong.code).toBe(1);
+    expect(`${wrong.out}\n${wrong.err}`).toContain("bad signature");
+
+    srv.store.db.run("UPDATE attempts SET provenance = provenance || ' ' WHERE id = ?", [att.id]);
+    const tampered = await cli(["--pubkey", pubFile]);
+    expect(tampered.code).toBe(1);
+    expect(`${tampered.out}\n${tampered.err}`).toContain("bad signature");
+  } finally {
+    await srv.stop();
+  }
 });
 
 test("pointing trustDir at a checkout finds trust/keys inside it", () => {

@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { keygenText, writeKeyPair } from "./auth/keygen";
-import { describeAttempt } from "./auth/provenance";
+import { describeAttempt, readSuppliedPublicKey } from "./auth/provenance";
 import { PRINCIPAL_ID, loadPrivateKey, requestTarget, signHeaders } from "./auth/sign";
 import { CnocClient, loadClientConfig } from "./client/client";
 import { feedCommand } from "./feed";
@@ -49,7 +49,9 @@ Hosts
   cnoc hosts [--json]                      with the version each runs and why one has not caught up
   cnoc hosts approve NAME | drain NAME | undrain NAME
   cnoc attach ATTEMPT [STAGE]              read-only view of a session on this host
-  cnoc verify ID                           check the host signature on each finished attempt
+  cnoc verify ID [--pubkey KEY]           check each finished attempt's host signature
+                                           KEY is a PEM or base64 SPKI file, or the key text;
+                                           without it, the key the server stored is used
 
 Keys
   cnoc keygen --id ID [--role admin|submitter] [--out FILE]
@@ -546,17 +548,26 @@ async function main(): Promise<void> {
     }
 
     case "verify": {
+      if (flags.pubkey === true) throw new CliError("--pubkey needs a file or a key");
+      let pinned: string | null = null;
+      if (typeof flags.pubkey === "string") {
+        try {
+          pinned = readSuppliedPublicKey(flags.pubkey);
+        } catch (e) {
+          throw new CliError((e as Error).message);
+        }
+      }
       const jobId = need(0, "ID");
       const r = await api<{ job: JobInfo; attempts: AttemptRow[] }>("GET", `/v1/job?id=${encodeURIComponent(jobId)}`);
-      const hosts = await api<{ hosts: HostInfo[] }>("GET", "/v1/hosts");
-      const byName = new Map(hosts.hosts.map((h) => [h.name, h.pubkey]));
+      const hosts = pinned ? null : await api<{ hosts: HostInfo[] }>("GET", "/v1/hosts");
+      const byName = new Map(hosts?.hosts.map((h) => [h.name, h.pubkey]));
       console.log(`${r.job.id}  ${r.job.state}`);
       if (r.attempts.length === 0) return console.log("  no attempts");
       let bad = 0;
       for (const a of r.attempts) {
-        const line = describeAttempt(a, byName.get(a.host) ?? null);
+        const line = describeAttempt(a, pinned ?? byName.get(a.host) ?? null);
         if (!line.ok) bad++;
-        console.log(`  ${line.text}`);
+        console.log(`  ${line.text}${pinned ? " (supplied key)" : ""}`);
       }
       if (bad > 0) throw new CliError(`${bad} attempt${bad === 1 ? "" : "s"} failed verification`);
       return;

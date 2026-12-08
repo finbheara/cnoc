@@ -240,6 +240,8 @@ Update the server and the clients follow. On the server: `git pull`, then restar
 
 **Anywhere you administer from**, the `cnoc` command signs each request with an Ed25519 key. `cnoc keygen --role admin --id NAME` writes the private key (mode 0600) and prints the public key to commit as `trust/keys/admin/NAME.pub` in the config repository. `~/.config/cnoc/cli.json` is `{ "url", "key", "key_id" }`. `CNOC_URL`, `CNOC_KEY` and `CNOC_KEY_ID` override the file. Without the installer, `cnoc` is `bun /path/to/cnoc/src/cli.ts`.
 
+`cnoc verify JOB` checks each finished attempt's signature with the host public key the server stored. `cnoc verify JOB --pubkey KEY` checks it against a key you have instead: `KEY` is a path to a PEM or base64 SPKI file, or that key text. Without `--pubkey` the server's copy of the key is used.
+
 ```
 cnoc keygen --role admin --id NAME
 export CNOC_URL=http://controller.example:7878 CNOC_KEY=~/.config/cnoc/NAME.key CNOC_KEY_ID=NAME
