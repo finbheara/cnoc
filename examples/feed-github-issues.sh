@@ -39,7 +39,9 @@ usage() {
 FEED_REPO=${1:-${FEED_REPO:-}}
 FEED_LABEL=${2:-${FEED_LABEL:-}}
 FEED_TEMPLATE=${3:-${FEED_TEMPLATE:-}}
-[ -n "$FEED_REPO" ] && [ -n "$FEED_LABEL" ] && [ -n "$FEED_TEMPLATE" ] || usage
+if [ -z "$FEED_REPO" ] || [ -z "$FEED_LABEL" ] || [ -z "$FEED_TEMPLATE" ]; then
+  usage
+fi
 FEED_PROJECT=${4:-${FEED_PROJECT:-$(printf '%s' "${FEED_REPO##*/}" | tr '[:upper:]' '[:lower:]')}}
 limit=${FEED_LIMIT:-200}
 # GitHub's search returns at most 1000 results, so one more than the limit must fit in that.

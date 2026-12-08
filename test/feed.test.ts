@@ -239,7 +239,9 @@ test("a refused token stops the feeder with 78, in a loop too", async () => {
     const backlog = source([line({ template: "lane", key: "a" }), line({ template: "lane", key: "b" })]);
     expect(await feed(parseFeedArgs(["--every", "1s", "--", ...backlog]), f.deps)).toBe(EXIT_FATAL);
     expect(f.calls.length).toBe(1);
-    expect(f.err.at(-1)).toBe(`[feed] the server refused the token (${status}): bad token; not retrying (exit 78)`);
+    expect(f.err.at(-1)).toBe(
+      `[feed] the server refused the credentials (${status}): bad token; not retrying (exit 78)`,
+    );
   }
 });
 

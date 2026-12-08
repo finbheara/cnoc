@@ -44,6 +44,9 @@ export interface AttemptRow {
   started_at: number | null;
   ended_at: number | null;
   result: unknown;
+  /** Canonical run record the host signed, when this attempt ended on a host. */
+  provenance: string | null;
+  provenance_sig: string | null;
 }
 
 export interface HostRow {
@@ -96,6 +99,14 @@ export class Store {
     this.db.run(`CREATE TABLE IF NOT EXISTS templates(
       id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, body TEXT NOT NULL, source TEXT,
       added_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, runs INTEGER NOT NULL DEFAULT 0, last_run_at INTEGER, last_job TEXT)`);
+    this.addAttemptColumn("provenance");
+    this.addAttemptColumn("provenance_sig");
+  }
+
+  /** Existing databases predate host-signed run records. */
+  private addAttemptColumn(name: "provenance" | "provenance_sig"): void {
+    const cols = this.db.query("PRAGMA table_info(attempts)").all() as { name: string }[];
+    if (!cols.some((c) => c.name === name)) this.db.run(`ALTER TABLE attempts ADD COLUMN ${name} TEXT`);
   }
 
   close(): void {
@@ -479,7 +490,7 @@ export class Store {
   }
 
   /** Records a finished attempt. A report for an attempt that is no longer open is ignored. */
-  ended(end: AttemptEnd, host: string): "ok" | "stale" {
+  ended(end: AttemptEnd, host: string, provenance?: { payload: string; sig: string }): "ok" | "stale" {
     return this.db.transaction(() => {
       if (this.started(end.attempt, host) === "stale") {
         const a = this.attempt(end.attempt);
@@ -488,8 +499,16 @@ export class Store {
       }
       const a = this.attempt(end.attempt) as AttemptRow;
       this.db.run(
-        "UPDATE attempts SET state = 'ended', outcome = ?, reason = ?, ended_at = ?, result = ? WHERE id = ?",
-        [end.outcome, end.reason, Date.now(), json(end.results), a.id],
+        "UPDATE attempts SET state = 'ended', outcome = ?, reason = ?, ended_at = ?, result = ?, provenance = ?, provenance_sig = ? WHERE id = ?",
+        [
+          end.outcome,
+          end.reason,
+          Date.now(),
+          json(end.results),
+          provenance?.payload ?? null,
+          provenance?.sig ?? null,
+          a.id,
+        ],
       );
       const { handoff, usage } = reportedFields(end.results, end.outcome);
       this.emit("attempt.ended", {

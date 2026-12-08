@@ -10,6 +10,7 @@ import { CnocClient } from "../src/client/client";
 import { Tmux } from "../src/client/tmux";
 import type { ChangeEvent } from "../src/protocol";
 import { CnocServer, type HostInfo, type JobInfo } from "../src/server/server";
+import { authedFetch, testCreds } from "./credentials";
 import { STANDARD_TOTAL, standardSession } from "./transcript-fixture";
 
 // Each test starts real tmux sessions and waits for client and server to agree, so one legitimately
@@ -22,6 +23,7 @@ const POLL_MS = 50;
 const UNTIL_MS = 15_000;
 
 const root = specTempDir("cnoc-report-e2e-");
+const creds = testCreds(root);
 const project = join(root, "proj");
 // Not the socket test/e2e.test.ts uses: both files can run in one process.
 const socket = `cnoc-test-report-${process.pid}`;
@@ -38,11 +40,7 @@ interface Res {
 }
 
 async function api(method: string, path: string, body?: unknown): Promise<Res> {
-  const res = await fetch(`${server.url}${path}`, {
-    method,
-    headers: { authorization: `Bearer ${server.adminToken}`, "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  const res = await authedFetch(server.url, method, path, body, creds.admin);
   return { status: res.status, ...((await res.json()) as object) } as Res;
 }
 
@@ -84,7 +82,13 @@ const newClient = () =>
 
 beforeAll(async () => {
   mkdirSync(project, { recursive: true });
-  server = await new CnocServer({ dataDir: join(root, "data"), port: 0, openEnrollment: true, log: quiet }).start();
+  server = await new CnocServer({
+    dataDir: join(root, "data"),
+    port: 0,
+    trustDir: creds.trustDir,
+    openEnrollment: true,
+    log: quiet,
+  }).start();
   client = await newClient().start();
   await until("alpha online", async () =>
     (await api("GET", "/v1/hosts")).hosts.find((h) => h.name === "alpha" && h.online),
@@ -114,7 +118,13 @@ const ofJob = (jobId: string, type: string) => async () =>
 /** `cnoc show ID` against the test server. Asynchronous: the server answering it runs in this process. */
 async function show(jobId: string): Promise<string> {
   const p = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), "show", jobId], {
-    env: { PATH: process.env.PATH ?? "", HOME: root, CNOC_URL: server.url, CNOC_TOKEN: server.adminToken },
+    env: {
+      PATH: process.env.PATH ?? "",
+      HOME: root,
+      CNOC_URL: server.url,
+      CNOC_KEY: creds.admin.file,
+      CNOC_KEY_ID: creds.admin.id,
+    },
     stdout: "pipe",
   });
   return new Response(p.stdout).text();
