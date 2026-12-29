@@ -239,3 +239,53 @@ test("an attempt whose run record does not verify still ends, without a stored r
     await srv.stop();
   }
 });
+
+test("during a cutover the CLI sends the old token as well as the signature, so either server takes it", async () => {
+  const dir = join(root, "cutover");
+  const creds = testCreds(dir);
+  const cli = (env: Record<string, string>) => {
+    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), "queue", "--json"], {
+      // Its own home, so no cli.json of the person running the tests is read.
+      env: { PATH: process.env.PATH ?? "", HOME: dir, ...env },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return Promise.all([new Response(proc.stderr).text(), proc.exited]).then(([err, code]) => ({ err, code }));
+  };
+  const key = { CNOC_KEY: creds.admin.file, CNOC_KEY_ID: creds.admin.id };
+
+  // A server from before signed requests: it knows one token and has never heard of the signature headers.
+  const seen: Headers[] = [];
+  const old = Bun.serve({
+    port: 0,
+    fetch: (req) => {
+      seen.push(req.headers);
+      const ok = req.headers.get("authorization") === "Bearer old-token";
+      return Response.json(ok ? { jobs: [] } : { error: "unauthorized" }, { status: ok ? 200 : 401 });
+    },
+  });
+  const upgraded = await new CnocServer({
+    dataDir: join(dir, "data"),
+    port: 0,
+    trustDir: creds.trustDir,
+    log: quiet,
+  }).start();
+  try {
+    const oldUrl = `http://127.0.0.1:${old.port}`;
+    expect((await cli({ CNOC_URL: oldUrl, CNOC_TOKEN: "old-token", ...key })).code).toBe(0);
+    expect(seen.at(-1)?.get("x-cnoc-sig")).toBeTruthy();
+    expect((await cli({ CNOC_URL: oldUrl, CNOC_TOKEN: "old-token" })).code).toBe(0);
+    expect(seen.at(-1)?.get("x-cnoc-sig")).toBeNull();
+
+    expect((await cli({ CNOC_URL: upgraded.url, CNOC_TOKEN: "old-token", ...key })).code).toBe(0);
+    expect((await cli({ CNOC_URL: upgraded.url, ...key })).code).toBe(0);
+    const tokenOnly = await cli({ CNOC_URL: upgraded.url, CNOC_TOKEN: "old-token" });
+    expect(tokenOnly.code).not.toBe(0);
+    expect(tokenOnly.err).toContain("this server no longer accepts a token");
+    const nothing = await cli({ CNOC_URL: upgraded.url });
+    expect(nothing.err).toContain("no credentials");
+  } finally {
+    await old.stop(true);
+    await upgraded.stop();
+  }
+});

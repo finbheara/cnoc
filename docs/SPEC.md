@@ -272,7 +272,7 @@ State is reconciled, not assumed. Both sides can restart at any time.
 
 ## 9. HTTP API
 
-Every call except `GET /v1/health` and the WebSocket upgrade is signed with Ed25519. There is no bearer token. The signed bytes, with no trailing newline, are:
+Every call except `GET /v1/health` and the WebSocket upgrade is signed with Ed25519. There is no bearer token: the server ignores an `Authorization` header. The `cnoc` command still sends a token it is configured with (`CNOC_TOKEN`, or `token` in `cli.json`) beside the signature, so that one configuration works against a server from before signed requests and against this one while a deployment is switched over. With a token and no key it sends the token alone, and reports a 401 as a server that no longer accepts one. The signed bytes, with no trailing newline, are:
 
 ```
 CNOC-HTTP/1

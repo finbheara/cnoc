@@ -69,6 +69,7 @@ Inside a job (the harness calls these)
   cnoc usage                               record token usage so far without ending; for a Stop hook
 
 Connection: CNOC_URL, CNOC_KEY and CNOC_KEY_ID, or ~/.config/cnoc/cli.json { "url", "key", "key_id" }.
+A token from before signed requests (CNOC_TOKEN, or "token" in that file) is still sent, for a server not yet upgraded.
 Inside a job the client's local socket is used. That attempt token never leaves the host.`;
 
 function parseArgs(argv: string[]): { pos: string[]; flags: Record<string, string | true>; sets: string[] } {
@@ -116,7 +117,7 @@ interface CliFile {
   url?: string;
   key?: string;
   key_id?: string;
-  /** Ignored. Present only so an old file produces a clear error. */
+  /** The admin token of a server that has not been upgraded yet. Sent as well as the signature; see `api`. */
   token?: string;
 }
 
@@ -156,42 +157,37 @@ async function api<T>(
     const base = process.env.CNOC_URL ?? cfg.url ?? "http://127.0.0.1:7878";
     const keyPath = process.env.CNOC_KEY ?? (cfg.key ? home(cfg.key) : undefined);
     const keyId = process.env.CNOC_KEY_ID ?? cfg.key_id;
-    const health = new URL(path, base).pathname === "/v1/health";
-    if (!keyPath || !keyId) {
-      if (!health) {
-        const stale = process.env.CNOC_TOKEN || cfg.token;
-        throw new CliError(
-          stale
-            ? "static tokens are no longer accepted; set CNOC_KEY and CNOC_KEY_ID (cnoc keygen)"
-            : "no credentials: set CNOC_KEY and CNOC_KEY_ID, or write ~/.config/cnoc/cli.json",
-          401,
-        );
-      }
-      res = await fetch(`${base}${path}`, { method, ...(signal ? { signal } : {}) }).catch((e: Error) => {
-        throw new CliError(`cannot reach ${base}: ${e.message}`);
-      });
-    } else {
-      if (!existsSync(keyPath)) throw new CliError(`no such key: ${keyPath}`, 401);
-      const url = new URL(path, base);
-      const headers = {
-        ...signHeaders({
-          method,
-          target: requestTarget(url),
-          body: raw,
-          keyId,
-          privateKey: loadPrivateKey(readFileSync(keyPath, "utf8")),
-        }),
-        ...(body !== undefined ? { "content-type": contentType } : {}),
-      };
-      res = await fetch(url, {
-        method,
-        headers,
-        body: body === undefined ? undefined : raw,
-        ...(signal ? { signal } : {}),
-      }).catch((e: Error) => {
-        throw new CliError(`cannot reach ${base}: ${e.message}`);
-      });
-    }
+    // For the cutover only: a server not yet upgraded takes the old token and ignores the signature, and an
+    // upgraded one does the reverse. Sending both lets one config work on either side of the switch.
+    const token = process.env.CNOC_TOKEN ?? (process.env.CNOC_KEY ? undefined : cfg.token);
+    const url = new URL(path, base);
+    const signed = keyPath && keyId ? { keyPath, keyId } : null;
+    if (!signed && !token && url.pathname !== "/v1/health")
+      throw new CliError("no credentials: set CNOC_KEY and CNOC_KEY_ID, or write ~/.config/cnoc/cli.json", 401);
+    if (signed && !existsSync(signed.keyPath)) throw new CliError(`no such key: ${signed.keyPath}`, 401);
+    const headers = {
+      ...(signed
+        ? signHeaders({
+            method,
+            target: requestTarget(url),
+            body: raw,
+            keyId: signed.keyId,
+            privateKey: loadPrivateKey(readFileSync(signed.keyPath, "utf8")),
+          })
+        : {}),
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(body !== undefined ? { "content-type": contentType } : {}),
+    };
+    res = await fetch(url, {
+      method,
+      headers,
+      body: body === undefined ? undefined : raw,
+      ...(signal ? { signal } : {}),
+    }).catch((e: Error) => {
+      throw new CliError(`cannot reach ${base}: ${e.message}`);
+    });
+    if (res.status === 401 && !signed && token)
+      throw new CliError("this server no longer accepts a token; set CNOC_KEY and CNOC_KEY_ID (cnoc keygen)", 401);
   }
   const out = (await res.json().catch(() => ({}))) as T & { error?: string };
   if (!res.ok) throw new CliError(out.error ?? `${res.status} ${res.statusText}`, res.status);

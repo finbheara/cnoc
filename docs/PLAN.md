@@ -77,6 +77,7 @@ Not built:
 - **A canonical form for hashed JSON.** The run record and the results hash are `JSON.stringify` of an object, which depends on key order. The server hashes the results it received and stores the record's bytes as sent, so this holds today; a second implementation would need a defined form.
 - **Rate limits before the signature check.** A caller with no key costs a header parse and is refused; a caller with a key costs a signature check and a database write per request, bounded only by that key's nonce budget.
 - **A changelog event for an unsigned outcome.** It is logged and `cnoc verify` reports it; nothing in the changelog marks it.
+- **Drop the token from the CLI.** It still sends a configured token beside the signature, for a server not yet upgraded. Remove that once no such server is left.
 - **Signed changelog entries** and prompts encrypted to host keys. These matter only if the server is ever run by someone else.
 
 ### 5. Git as a full intake path
