@@ -268,7 +268,7 @@ State is reconciled, not assumed. Both sides can restart at any time.
 - A host name is bound to the first key that claimed it.
 - One state directory serves one client process. A second connection under the same identity replaces the first, and the replaced client backs off.
 - There is no API token. `welcome` carries the heartbeat interval only. A job talks to the server through the client's local socket; the client signs the forwarded call with the host key. The attempt token on that socket is checked by the client and is not a server credential.
-- When an attempt finishes, the host signs a run record and sends it on `ended`. The bytes are one JSON object with `v` 1: attempt, job, host, outcome, reason, the host's start and end times, and the sha256 of the stage results and of the scrollback the host saved. The server checks the signature against the enrolled public key, and that the record matches the attempt and the results, before it stores the record and the signature. It does not have the scrollback, so the log hash is the host's word, covered by the signature. An open attempt whose signature does not verify is not recorded and not acknowledged. `cnoc verify ID` checks the stored signature again, using the host public key the server reports. `cnoc verify ID --pubkey KEY` checks it against a key you supply instead: `KEY` is a path to a PEM or base64 SPKI file (`~/` is expanded), or that key text itself. The same key is used for every attempt of the job. A restart of the server, or an attempt the server itself closed (`abandoned`, `lost-by-host`), has no host signature.
+- When an attempt finishes, the host signs a run record and sends it on `ended`. The bytes are one JSON object with `v` 1: attempt, job, host, outcome, reason, the host's start and end times, and the sha256 of the stage results and of the scrollback the host saved. The server checks the signature against the enrolled public key, and that the record matches the attempt and the results, before it stores the record and the signature. It does not have the scrollback, so the log hash is the host's word, covered by the signature. A record that is missing or fails any of those checks is not stored and the reason is logged, but the outcome is still recorded and acknowledged: the connection is that host's own, as it was before records were signed, and an attempt left open would hold its slot for good. `cnoc verify` reports such an attempt as missing its host signature. An attempt that ended on a client older than this, and was reported after the upgrade, is the ordinary case. `cnoc verify ID` checks the stored signature again, using the host public key the server reports. `cnoc verify ID --pubkey KEY` checks it against a key you supply instead: `KEY` is a path to a PEM or base64 SPKI file (`~/` is expanded), or that key text itself. The same key is used for every attempt of the job. A restart of the server, or an attempt the server itself closed (`abandoned`, `lost-by-host`), has no host signature.
 
 ## 9. HTTP API
 
@@ -283,7 +283,9 @@ METHOD
 <sha256 hex of the raw body>
 ```
 
-The path and query are the request target as sent. Query order is part of the signature. An empty body hashes the empty string. The headers are `X-Cnoc-Key`, `X-Cnoc-Ts`, `X-Cnoc-Nonce` and `X-Cnoc-Sig` (base64). The server accepts a timestamp within 300 seconds of its clock, inclusive, and rejects a nonce it has already seen for that key. The same nonce from a different key is a different request. The nonce cache is in memory, holds 10,000 entries, and is forgotten when the process restarts, so a restart can replay a request until its own timestamp expires. A signature that does not verify is refused before the nonce is stored. When the cache is full of unexpired nonces, new requests are refused rather than forgetting one that could still be replayed.
+The path and query are the request target as sent. Query order is part of the signature. An empty body hashes the empty string. The headers are `X-Cnoc-Key`, `X-Cnoc-Ts`, `X-Cnoc-Nonce` and `X-Cnoc-Sig` (base64). The server accepts a timestamp within 300 seconds of its clock, inclusive, and rejects a nonce it has already seen for that key. The same nonce from a different key is a different request. Accepted nonces are rows in the server's database, kept until the timestamp they came with leaves the window, so a restart does not forget them and a request captured before one is still a replay after it. A signature that does not verify is refused before the nonce is stored. Each key may hold 4,096 unexpired nonces. A key that has used them all is answered 429 until its oldest expire, rather than forgetting one that could still be replayed; no other key is affected. A host's budget is shared by the jobs that use its proxy.
+
+The headers, the clock and the key are checked before the body is read. A body over 4 MiB is refused with 413.
 
 `X-Cnoc-Key` is the key id. For a person it is the file name of a public key. For a host it is `host:<name>`, checked with the public key stored at enrollment. A pending or unknown host is refused as an unknown key.
 
@@ -294,13 +296,15 @@ trust/keys/admin/<id>.pub
 trust/keys/submitter/<id>.pub
 ```
 
-The server's `trustDir` is that checkout, or the `trust/keys` directory itself. Keys are read at start, on SIGHUP, and when a listed file's mtime or size changes, which the next request notices. A file that is not a usable public key is skipped and logged. The same id twice refuses to start; a later reload that finds a duplicate keeps the set already loaded. The server does not fetch the repository. The changelog actor is `admin:<id>`, `submitter:<id>` or `host:<name>`.
+The server's `trustDir` is that checkout, or the `trust/keys` directory itself. Keys are read at start, on SIGHUP, and when a listed file's mtime or size changes, which the next request notices. A file that is not an Ed25519 public key is skipped and logged: a key of any other kind (RSA, P-256) is not accepted for a person or for a host. The same id twice refuses to start; a later reload that finds a duplicate keeps the set already loaded. The server does not fetch the repository. The changelog actor is `admin:<id>`, `submitter:<id>` or `host:<name>`.
 
 | Role | May |
 |---|---|
 | admin | Every call. |
 | submitter | Reads, and `POST /v1/template/run`. Not a raw submit, cancel, requeue, priority, template add or remove, approve, drain, abandon or subscriptions. |
 | host | Submit, read, cancel, requeue, priority and template run. Not the admin calls. |
+
+The roles allowed on each route are one table (`src/auth/roles.ts`). A route that is not in it is answered 404 for every role, an admin included, so a new route is closed until it is listed.
 
 | Call | Purpose |
 |---|---|
@@ -364,6 +368,8 @@ Specified but not built:
 - The server speaks plain HTTP. A signature does not hide the body. Run it behind TLS or on a private network.
 - The local socket is readable only by the client's user. A job's attempt token is valid for that attempt only, and only on that socket.
 - `cnoc verify` uses the host public key the server stored at enrollment, unless `--pubkey` supplies another (a PEM or base64 SPKI file, or the key text). Host keys are not yet pinned in the config repository.
+- A job runs as the same user as the client, so it can read `host.key`. With it a job can make the host's HTTP calls and sign a run record. A run record therefore shows that the holder of the host's key vouched for an attempt, not that the client ran it as described. Running jobs as another user is not built (`docs/PLAN.md` §4).
+- The signature covers the method, the target, the time, the nonce and the body. It does not cover `Content-Type`, or which server the request was meant for: a request signed for one server is valid at another that trusts the same key, once, within the time window.
 - `ENV` is stored in the job text. Do not put secrets in it.
 
 ## 13. Decisions and why

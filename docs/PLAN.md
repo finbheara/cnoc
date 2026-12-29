@@ -62,9 +62,9 @@ In rough order of value.
 
 Built:
 
-- **Signed HTTP.** Every request except health is Ed25519 over the method, the path and query, a timestamp, a nonce and the body hash. The server rejects a timestamp outside five minutes and a nonce it has already seen. There is no admin token and no host API token. `GET /v1/health` stays open. The attempt token on a host's local socket stays, and never reaches the server: the client signs the forward with the host key.
-- **Roles from a config checkout.** `trustDir` points at a checkout of the private config repository, or at its `trust/keys` directory. Public keys are `trust/keys/admin/<id>.pub` and `trust/keys/submitter/<id>.pub`. The tree is re-read on SIGHUP and when a file's mtime or size changes. An admin may do everything. A submitter may read and run a template. A host, signing with the key it enrolled with, may submit, read, cancel, requeue and set priority.
-- **Host-signed provenance.** A host signs the record of each attempt it finishes: job, host, times, outcome, and the hashes of the results and the scrollback. The server checks the signature before storing it. `cnoc verify` checks it again with the enrolled public key, or with a key given by `--pubkey` (a PEM or base64 SPKI file, or the key text).
+- **Signed HTTP.** Every request except health is Ed25519 over the method, the path and query, a timestamp, a nonce and the body hash. The server rejects a timestamp outside five minutes and a nonce it has already seen, including one it saw before a restart. Each key has its own nonce budget, so one key cannot lock out another. Only Ed25519 keys are accepted. A body over 4 MiB is refused, and nothing is read from a caller with no key. There is no admin token and no host API token. `GET /v1/health` stays open. The attempt token on a host's local socket stays, and never reaches the server: the client signs the forward with the host key.
+- **Roles from a config checkout.** `trustDir` points at a checkout of the private config repository, or at its `trust/keys` directory. Public keys are `trust/keys/admin/<id>.pub` and `trust/keys/submitter/<id>.pub`. The tree is re-read on SIGHUP and when a file's mtime or size changes. An admin may do everything. A submitter may read and run a template. A host, signing with the key it enrolled with, may submit, read, cancel, requeue and set priority. Every route is listed with its roles, and an unlisted route is closed to everyone.
+- **Host-signed provenance.** A host signs the record of each attempt it finishes: job, host, times, outcome, and the hashes of the results and the scrollback. The server checks the signature before storing it; an outcome whose record fails the check is still recorded, without one. `cnoc verify` checks it again with the enrolled public key, or with a key given by `--pubkey` (a PEM or base64 SPKI file, or the key text).
 
 Not built:
 
@@ -72,6 +72,11 @@ Not built:
 - **A directory repository** for host keys and version pins. Host keys are still approved with one command; only admin and submitter keys are files in the config repository. The version is still whatever the server runs. Without `--pubkey`, `cnoc verify` trusts the public key the server stored at enrollment.
 - **Checkout roots.** A host does not yet pin project paths with `realpath` under an allowed root.
 - **Template-only intake for hosts.** A submitter cannot post a raw Jobfile. A host still can, including a job that uses the host's proxy.
+- **Jobs as another user.** A job runs as the client's user and can read `host.key`, so it can act as the host over HTTP and sign a run record. Until jobs run as a separate user, or the host key can do less, a run record is the word of whoever holds that key.
+- **Sign more of the request.** The signature does not cover `Content-Type` (which `POST /v1/jobs` branches on) or the server the request was meant for, so a request is valid once at any server that trusts the same key.
+- **A canonical form for hashed JSON.** The run record and the results hash are `JSON.stringify` of an object, which depends on key order. The server hashes the results it received and stores the record's bytes as sent, so this holds today; a second implementation would need a defined form.
+- **Rate limits before the signature check.** A caller with no key costs a header parse and is refused; a caller with a key costs a signature check and a database write per request, bounded only by that key's nonce budget.
+- **A changelog event for an unsigned outcome.** It is logged and `cnoc verify` reports it; nothing in the changelog marks it.
 - **Signed changelog entries** and prompts encrypted to host keys. These matter only if the server is ever run by someone else.
 
 ### 5. Git as a full intake path

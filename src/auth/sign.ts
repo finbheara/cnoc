@@ -17,6 +17,9 @@ export const HEADER_TS = "x-cnoc-ts";
 export const HEADER_NONCE = "x-cnoc-nonce";
 export const HEADER_SIG = "x-cnoc-sig";
 
+/** The largest request body the server reads. A batch of Jobfiles is a few kilobytes each. */
+export const MAX_BODY_BYTES = 4 * 1024 * 1024;
+
 /** Path and query as the URL parser will see them on both sides. Query order is kept. */
 export function requestTarget(url: URL): string {
   return `${url.pathname}${url.search}`;
@@ -56,23 +59,31 @@ export function spkiPem(key: KeyObject): string {
   return createPublicKey(key).export({ type: "spki", format: "pem" }).toString();
 }
 
+/**
+ * Ed25519 and nothing else. `verify` would check a signature with whatever kind of key
+ * it is handed, so a key of another kind is refused where it is loaded.
+ */
+export function ed25519(key: KeyObject): KeyObject {
+  if (key.asymmetricKeyType !== "ed25519") throw new Error(`not an Ed25519 key (${key.asymmetricKeyType ?? key.type})`);
+  return key;
+}
+
 /** PEM (the form committed to cnocma) or raw SPKI DER in base64 (the form hosts store). */
 export function loadPublicKey(material: string): KeyObject {
   const text = material.trim();
-  if (text.includes("BEGIN PUBLIC KEY")) return createPublicKey(text);
+  if (text.includes("BEGIN PUBLIC KEY")) return ed25519(createPublicKey(text));
   const der = Buffer.from(text.replace(/\s+/g, ""), "base64");
   if (der.length === 0) throw new Error("empty public key");
-  return createPublicKey({ key: der, format: "der", type: "spki" });
+  return ed25519(createPublicKey({ key: der, format: "der", type: "spki" }));
 }
 
 export function loadPrivateKey(material: string): KeyObject {
-  return createPrivateKey(material);
+  return ed25519(createPrivateKey(material));
 }
 
 export function verifyBytes(publicKey: KeyObject, payload: string | Uint8Array, sigB64: string): boolean {
   try {
-    const data = typeof payload === "string" ? Buffer.from(payload) : Buffer.from(payload);
-    return verify(null, data, publicKey, Buffer.from(sigB64, "base64"));
+    return verify(null, Buffer.from(payload), ed25519(publicKey), Buffer.from(sigB64, "base64"));
   } catch {
     return false;
   }

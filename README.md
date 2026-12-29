@@ -221,7 +221,7 @@ git clone https://github.com/finbheara/cnoc && cd cnoc && bun install
 bun src/cli.ts server --host 0.0.0.0
 ```
 
-Put TLS in front of it, or keep it on a private network; the server speaks plain HTTP and a signature does not hide the body. Set `trustDir` in the server config to a checkout of the config repository (or to its `trust/keys` directory) so admin and submitter keys load. `SIGHUP` re-reads them. Keeping the server running is up to you for now.
+Put TLS in front of it, or keep it on a private network; the server speaks plain HTTP and a signature does not hide the body. Set `trustDir` in the server config to a checkout of the config repository (or to its `trust/keys` directory) so admin and submitter keys load. Only Ed25519 keys are accepted. `SIGHUP` re-reads them. Keeping the server running is up to you for now.
 
 ### Updates
 

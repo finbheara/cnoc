@@ -167,7 +167,7 @@ test("a submitter may read and run a template, and may not submit or administer"
   expect((await authedFetch(server.url, "GET", "/v1/hosts", undefined, creds.submitter)).status).toBe(200);
   const submit = await authedFetch(server.url, "POST", "/v1/jobs", { jobs: [job("auth/nope")] }, creds.submitter);
   expect(submit.status).toBe(403);
-  expect((await submit.json()).error).toBe("submitter cannot do that");
+  expect((await submit.json()).error).toBe("a submitter key cannot do that");
   const add = await authedFetch(server.url, "POST", "/v1/templates", { text }, creds.submitter);
   expect(add.status).toBe(403);
   expect((await add.json()).error).toBe("admin key required");
@@ -213,11 +213,11 @@ test("an approved host signs its own HTTP calls and is not an admin", async () =
 
 test("the nonce cache expires with the skew window and does not drop a live nonce", () => {
   let now = 1_700_000_000_000;
-  const cache = new NonceCache(2, () => now);
+  const cache = new NonceCache(undefined, 2, () => now);
   expect(cache.remember("a", "n1", 1_700_000_000, 300)).toBe("ok");
   expect(cache.remember("a", "n1", 1_700_000_000, 300)).toBe("replay");
-  expect(cache.remember("b", "n1", 1_700_000_000, 300)).toBe("ok");
-  expect(cache.remember("a", "n2", 1_700_000_000, 300)).toBe("full");
+  expect(cache.remember("a", "n2", 1_700_000_000, 300)).toBe("ok");
+  expect(cache.remember("a", "n3", 1_700_000_000, 300)).toBe("full");
   now += 301_000;
   expect(cache.remember("a", "n1", Math.floor(now / 1000), 300)).toBe("ok");
 });

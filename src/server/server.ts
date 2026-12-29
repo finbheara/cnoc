@@ -10,6 +10,7 @@ import type { Server as BunServer, ServerWebSocket } from "bun";
 import { HttpAuth } from "../auth/http";
 import { verifyRun } from "../auth/provenance";
 import { refuse } from "../auth/roles";
+import { MAX_BODY_BYTES, ed25519 } from "../auth/sign";
 import type {
   ChangeEvent,
   ClientMsg,
@@ -130,6 +131,7 @@ export class CnocServer {
       trustDir: opts.trustDir ?? null,
       log: (l) => this.log(l),
       hostKey: (name) => this.store.host(name),
+      db: this.store.db,
     });
   }
 
@@ -157,6 +159,7 @@ export class CnocServer {
       port: this.opts.port ?? 7878,
       hostname: this.opts.hostname ?? "127.0.0.1",
       idleTimeout: 255,
+      maxRequestBodySize: MAX_BODY_BYTES,
       fetch: (req, server) => this.fetch(req, server),
       websocket: {
         open: (ws) =>
@@ -330,19 +333,15 @@ export class CnocServer {
         return;
       }
       case "ended": {
+        // Only the host that holds the attempt has anything to attest. A record that fails the check is not
+        // stored, but the outcome still is: this connection is that host's, as it was before records were
+        // signed, and an attempt left open would hold its slot for good. `cnoc verify` reports it unsigned.
         const known = this.store.attempt(msg.attempt);
-        // Not this host's attempt: nothing to attest. Drop it the way a late report always was.
-        if (!known || known.host !== host) {
-          this.store.ended(msg, host);
-          this.send(ws, { t: "ack", attempt: msg.attempt });
-          return;
-        }
-        const checked = verifyRun(this.store.host(host)?.pubkey ?? "", host, known.job, msg);
-        if (!checked.ok) {
-          this.log(`provenance rejected from ${host} for attempt ${msg.attempt}: ${checked.reason}`);
-          return;
-        }
-        this.store.ended(msg, host, { payload: checked.payload, sig: checked.sig });
+        const checked =
+          known?.host === host ? verifyRun(this.store.host(host)?.pubkey ?? "", host, known.job, msg) : null;
+        if (checked && !checked.ok)
+          this.log(`run record from ${host} for attempt ${msg.attempt} not stored: ${checked.reason}`);
+        this.store.ended(msg, host, checked?.ok ? { payload: checked.payload, sig: checked.sig } : undefined);
         this.send(ws, { t: "ack", attempt: msg.attempt });
         return;
       }
@@ -360,7 +359,7 @@ export class CnocServer {
     }
     let ok = false;
     try {
-      const key = createPublicKey({ key: Buffer.from(msg.pubkey, "base64"), format: "der", type: "spki" });
+      const key = ed25519(createPublicKey({ key: Buffer.from(msg.pubkey, "base64"), format: "der", type: "spki" }));
       ok = verify(null, Buffer.from(`cnoc-hello\n${msg.name}\n${ws.data.nonce}`), key, Buffer.from(msg.sig, "base64"));
     } catch {
       ok = false;

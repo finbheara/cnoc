@@ -1,0 +1,241 @@
+/**
+ * The limits of signed HTTP: what one key can use up, what a restart forgets, which keys
+ * count, which routes exist, how large a body may be, and what happens to an attempt whose
+ * run record does not verify. The server here is real; nothing needs tmux.
+ */
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { type KeyObject, generateKeyPairSync, sign } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { specTempDir } from "../scripts/testkit";
+import { NonceCache } from "../src/auth/nonce";
+import { knownRoutes, refuse } from "../src/auth/roles";
+import {
+  MAX_BODY_BYTES,
+  loadPrivateKey,
+  loadPublicKey,
+  requestTarget,
+  signHeaders,
+  spkiBase64,
+  verifyBytes,
+} from "../src/auth/sign";
+import { PROTOCOL } from "../src/protocol";
+import { CnocServer } from "../src/server/server";
+import { authedFetch, testCreds } from "./credentials";
+
+const root = specTempDir("cnoc-auth-limits-");
+const quiet = () => {};
+
+const job = (id: string) => `---\nid: ${id}\n---\nFROM proj\nHARNESS shell\nPROMPT true\n`;
+const spki = (key: KeyObject) => key.export({ type: "spki", format: "pem" }).toString();
+const spkiDer = (key: KeyObject) => key.export({ type: "spki", format: "der" }).toString("base64");
+
+test("a key that fills its nonce budget is refused alone", () => {
+  const cache = new NonceCache(undefined, 2, () => 1_700_000_000_000);
+  expect(cache.remember("greedy", "n1", 1_700_000_000, 300)).toBe("ok");
+  expect(cache.remember("greedy", "n2", 1_700_000_000, 300)).toBe("ok");
+  expect(cache.remember("greedy", "n3", 1_700_000_000, 300)).toBe("full");
+  // Another key still has all of its own, and can even use the nonces the first one spent.
+  expect(cache.remember("other", "n1", 1_700_000_000, 300)).toBe("ok");
+  expect(cache.remember("other", "n2", 1_700_000_000, 300)).toBe("ok");
+  // Refusing did not make room: nothing live was dropped.
+  expect(cache.remember("greedy", "n1", 1_700_000_000, 300)).toBe("replay");
+});
+
+test("a nonce is still spent after the database is closed and opened again", () => {
+  const file = join(root, "nonces.db");
+  const now = () => 1_700_000_000_000;
+  const first = new Database(file, { create: true });
+  expect(new NonceCache(first, 8, now).remember("a", "n1", 1_700_000_000, 300)).toBe("ok");
+  first.close();
+  const second = new Database(file);
+  try {
+    const cache = new NonceCache(second, 8, now);
+    expect(cache.remember("a", "n1", 1_700_000_000, 300)).toBe("replay");
+    expect(cache.remember("a", "n2", 1_700_000_000, 300)).toBe("ok");
+  } finally {
+    second.close();
+  }
+});
+
+test("a request replayed after the server restarts is refused", async () => {
+  const dir = join(root, "restart");
+  const creds = testCreds(dir);
+  const options = { dataDir: join(dir, "data"), port: 0, trustDir: creds.trustDir, log: quiet };
+  const send = (srv: CnocServer, headers: Record<string, string>) => fetch(new URL("/v1/jobs", srv.url), { headers });
+  const headers = signHeaders({
+    method: "GET",
+    target: "/v1/jobs",
+    body: new Uint8Array(),
+    keyId: creds.admin.id,
+    privateKey: creds.admin.key,
+  });
+
+  const before = await new CnocServer(options).start();
+  try {
+    expect((await send(before, headers)).status).toBe(200);
+  } finally {
+    await before.stop();
+  }
+  const after = await new CnocServer(options).start();
+  try {
+    const replayed = await send(after, headers);
+    expect(replayed.status).toBe(401);
+    expect((await replayed.json()).error).toBe("nonce already used");
+    expect((await authedFetch(after.url, "GET", "/v1/jobs", undefined, creds.admin)).status).toBe(200);
+  } finally {
+    await after.stop();
+  }
+});
+
+test("only an Ed25519 key is a key", async () => {
+  const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const p256 = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  for (const pair of [rsa, p256]) {
+    expect(() => loadPublicKey(spki(pair.publicKey))).toThrow(/not an Ed25519 key/);
+    expect(() => loadPublicKey(spkiDer(pair.publicKey))).toThrow(/not an Ed25519 key/);
+    expect(() => loadPrivateKey(pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString())).toThrow(
+      /not an Ed25519 key/,
+    );
+    // A signature its own key would vouch for is still not one this server takes.
+    const made = sign(null, Buffer.from("x"), pair.privateKey).toString("base64");
+    expect(verifyBytes(pair.publicKey, "x", made)).toBe(false);
+  }
+
+  const dir = join(root, "kinds");
+  const creds = testCreds(dir);
+  writeFileSync(join(dir, "trust", "keys", "admin", "rsa.pub"), spki(rsa.publicKey));
+  writeFileSync(join(dir, "trust", "keys", "admin", "p256.pub"), spki(p256.publicKey));
+  const logs: string[] = [];
+  const srv = await new CnocServer({
+    dataDir: join(dir, "data"),
+    port: 0,
+    trustDir: creds.trustDir,
+    log: (l) => logs.push(l),
+  }).start();
+  try {
+    expect(logs.some((l) => l.includes("skipping admin/rsa.pub: not an Ed25519 key"))).toBe(true);
+    expect(logs.some((l) => l.includes("skipping admin/p256.pub: not an Ed25519 key"))).toBe(true);
+    expect(srv.auth.counts()).toEqual({ admin: 1, submitter: 1 });
+    for (const [id, pair] of [
+      ["rsa", rsa],
+      ["p256", p256],
+    ] as const) {
+      const url = new URL("/v1/jobs", srv.url);
+      const headers = signHeaders({
+        method: "GET",
+        target: requestTarget(url),
+        body: new Uint8Array(),
+        keyId: id,
+        privateKey: pair.privateKey,
+      });
+      const res = await fetch(url, { headers });
+      expect(res.status).toBe(401);
+      expect((await res.json()).error).toBe("unknown key");
+    }
+  } finally {
+    await srv.stop();
+  }
+});
+
+test("every route the server answers is listed with its roles, and nothing else is a route", async () => {
+  const source = readFileSync(join(import.meta.dir, "..", "src", "server", "server.ts"), "utf8");
+  const served = [...source.matchAll(/case "((?:GET|POST|PUT|PATCH|DELETE) \/v1\/[^"]+)"/g)].map((m) => m[1]);
+  expect(served.length).toBeGreaterThan(0);
+  expect([...served].sort()).toEqual(knownRoutes().sort());
+
+  for (const role of ["admin", "submitter", "host"] as const)
+    expect(() => refuse(role, "POST /v1/not-yet-listed")).toThrow("no route: POST /v1/not-yet-listed");
+  expect(() => refuse("submitter", "POST /v1/jobs")).toThrow("a submitter key cannot do that");
+  expect(() => refuse("host", "POST /v1/host/approve")).toThrow("admin key required");
+  expect(() => refuse("host", "POST /v1/jobs")).not.toThrow();
+
+  const dir = join(root, "routes");
+  const creds = testCreds(dir);
+  const srv = await new CnocServer({
+    dataDir: join(dir, "data"),
+    port: 0,
+    trustDir: creds.trustDir,
+    log: quiet,
+  }).start();
+  try {
+    for (const key of [creds.admin, creds.submitter]) {
+      const res = await authedFetch(srv.url, "POST", "/v1/not-yet-listed", {}, key);
+      expect(res.status).toBe(404);
+    }
+  } finally {
+    await srv.stop();
+  }
+});
+
+test("a body over the limit is refused, and a caller with no key is refused before its body counts", async () => {
+  const dir = join(root, "body");
+  const creds = testCreds(dir);
+  const srv = await new CnocServer({
+    dataDir: join(dir, "data"),
+    port: 0,
+    trustDir: creds.trustDir,
+    log: quiet,
+  }).start();
+  try {
+    const atLimit = "x".repeat(MAX_BODY_BYTES);
+    const fits = await authedFetch(srv.url, "POST", "/v1/jobs", atLimit, creds.admin);
+    // Read and parsed: it is refused for what it says, not for its size.
+    expect(fits.status).toBe(400);
+    const over = await authedFetch(srv.url, "POST", "/v1/jobs", `${atLimit}x`, creds.admin);
+    expect(over.status).toBe(413);
+    const unsigned = await fetch(new URL("/v1/jobs", srv.url), { method: "POST", body: "x".repeat(64 * 1024) });
+    expect(unsigned.status).toBe(401);
+    expect((await authedFetch(srv.url, "POST", "/v1/jobs", job("body/ok"), creds.admin)).status).toBe(200);
+  } finally {
+    await srv.stop();
+  }
+});
+
+test("an attempt whose run record does not verify still ends, without a stored record", async () => {
+  const dir = join(root, "unsigned");
+  const creds = testCreds(dir);
+  const logs: string[] = [];
+  const srv = await new CnocServer({
+    dataDir: join(dir, "data"),
+    port: 0,
+    trustDir: creds.trustDir,
+    openEnrollment: true,
+    log: (l) => logs.push(l),
+    version: "v-now",
+  }).start();
+  const { privateKey } = generateKeyPairSync("ed25519");
+  const ws = new WebSocket(`${srv.url.replace(/^http/, "ws")}/v1/client`);
+  try {
+    // A host as an older client would be: it reports the end of its attempt with no run record.
+    const acked = new Promise<number>((resolve, reject) => {
+      ws.onclose = () => reject(new Error("closed before the ack"));
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(String(ev.data)) as { t: string; nonce?: string; attempt?: number };
+        const say = (m: unknown) => ws.send(JSON.stringify(m));
+        if (msg.t === "challenge") {
+          const sig = sign(null, Buffer.from(`cnoc-hello\nbox\n${msg.nonce}`), privateKey).toString("base64");
+          say({ t: "hello", name: "box", pubkey: spkiBase64(privateKey), sig, protocol: PROTOCOL, version: "v-now" });
+        } else if (msg.t === "welcome") {
+          const features = ["project/proj", "harness/shell"];
+          say({ t: "sync", capacity: { slots: 1 }, features, running: [], ended: [] });
+          void authedFetch(srv.url, "POST", "/v1/jobs", job("unsigned/1"), creds.admin);
+        } else if (msg.t === "assign") {
+          say({ t: "started", attempt: msg.attempt });
+          say({ t: "ended", attempt: msg.attempt, outcome: "done", reason: null, results: [] });
+        } else if (msg.t === "ack") resolve(msg.attempt as number);
+      };
+    });
+    const attempt = await acked;
+    const row = srv.store.attempt(attempt);
+    expect(row).toMatchObject({ state: "ended", outcome: "done", provenance: null, provenance_sig: null });
+    expect(srv.store.job("unsigned/1")?.state).toBe("done");
+    expect(srv.store.openAttempts("box")).toEqual([]);
+    expect(logs).toContain(`run record from box for attempt ${attempt} not stored: missing run signature`);
+  } finally {
+    ws.onclose = null;
+    ws.close();
+    await srv.stop();
+  }
+});
