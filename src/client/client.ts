@@ -6,7 +6,7 @@
  * It starts nothing while it cannot reach the server. Work already started keeps running
  * and its result waits in an outbox until the server acknowledges it.
  */
-import { type KeyObject, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { type KeyObject, createPublicKey, randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -20,7 +20,17 @@ import {
 import { arch, cpus, freemem, homedir, loadavg, platform, totalmem } from "node:os";
 import { join, resolve } from "node:path";
 import { sealRun } from "../auth/provenance";
-import { requestTarget, signHeaders } from "../auth/sign";
+import {
+  type Alg,
+  DEFAULT_ALG,
+  ED25519_DEPRECATION,
+  generateSigningKey,
+  keyAlg,
+  loadPrivateKey,
+  requestTarget,
+  signBytes,
+  signHeaders,
+} from "../auth/sign";
 import { type Adapter, parseAdapter } from "../jobfile";
 import type { AttemptEnd, ClientMsg, Measured, Resources, ServerMsg } from "../protocol";
 import { PROTOCOL } from "../protocol";
@@ -62,6 +72,8 @@ export interface ClientOptions {
   /** Replaces process.exit after an update, for tests. */
   exit?: (code: number) => void;
   log?: (line: string) => void;
+  /** Algorithm for a host key created on first start. An existing host.key is left as it is. */
+  alg?: Alg;
 }
 
 const BUILTIN_HARNESS_DIR = resolve(import.meta.dir, "../../harness");
@@ -112,10 +124,13 @@ export class CnocClient {
 
     const keyFile = join(dir, "host.key");
     if (!existsSync(keyFile)) {
-      const { privateKey } = generateKeyPairSync("ed25519");
+      const alg = opts.alg ?? DEFAULT_ALG;
+      const { privateKey } = generateSigningKey(alg);
       writeFileSync(keyFile, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+      if (alg === "ed25519") this.log(`WARNING: ${ED25519_DEPRECATION}`);
     }
-    this.key = createPrivateKey(readFileSync(keyFile));
+    this.key = loadPrivateKey(readFileSync(keyFile, "utf8"));
+    if (keyAlg(this.key) === "ed25519") this.log(`WARNING: host key is Ed25519. ${ED25519_DEPRECATION}`);
     this.pubkey = createPublicKey(this.key).export({ type: "spki", format: "der" }).toString("base64");
 
     // The harness calls `cnoc done` and friends; this puts that command on its PATH.
@@ -316,9 +331,7 @@ export class CnocClient {
     switch (msg.t) {
       case "challenge": {
         const mismatch = msg.version !== this.version || msg.protocol !== PROTOCOL;
-        const sig = sign(null, Buffer.from(`cnoc-hello\n${this.opts.config.name}\n${msg.nonce}`), this.key).toString(
-          "base64",
-        );
+        const sig = signBytes(this.key, `cnoc-hello\n${this.opts.config.name}\n${msg.nonce}`).toString("base64");
         this.ws?.send(
           JSON.stringify({
             t: "hello",
