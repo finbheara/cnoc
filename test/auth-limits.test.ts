@@ -89,24 +89,42 @@ test("a request replayed after the server restarts is refused", async () => {
   }
 });
 
-test("only an Ed25519 key is a key", async () => {
+test("only the allowed algorithms are keys", async () => {
   const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const p256 = generateKeyPairSync("ec", { namedCurve: "P-256" });
-  for (const pair of [rsa, p256]) {
-    expect(() => loadPublicKey(spki(pair.publicKey))).toThrow(/not an Ed25519 key/);
-    expect(() => loadPublicKey(spkiDer(pair.publicKey))).toThrow(/not an Ed25519 key/);
+  const mldsa44 = generateKeyPairSync("ml-dsa-44");
+  const x25519 = generateKeyPairSync("x25519");
+  // This OpenSSL may not offer secp256k1. When it does, the key is refused like P-256.
+  // When it does not, the SPKI cannot be read, and the key is still refused.
+  let k256: { privateKey: KeyObject; publicKey: KeyObject } | undefined;
+  try {
+    k256 = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
+  } catch {
+    const der =
+      "MFYwEAYHKoZIzj0CAQYFK4EEAAoDQgAEtbhd8ktyfOoq7DFQ420hxOZIgCbVyf/bC2+oM42OwCSnTw41o/5gVQPxf8rwExLMLZYoLsqPdk2l4jvnzQ6FRA==";
+    expect(() => loadPublicKey(der)).toThrow();
+  }
+  for (const pair of [rsa, p256, mldsa44, x25519, ...(k256 ? [k256] : [])]) {
+    expect(() => loadPublicKey(spki(pair.publicKey))).toThrow(/is not allowed/);
+    expect(() => loadPublicKey(spkiDer(pair.publicKey))).toThrow(/is not allowed/);
     expect(() => loadPrivateKey(pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString())).toThrow(
-      /not an Ed25519 key/,
+      /is not allowed/,
     );
     // A signature its own key would vouch for is still not one this server takes.
-    const made = sign(null, Buffer.from("x"), pair.privateKey).toString("base64");
-    expect(verifyBytes(pair.publicKey, "x", made)).toBe(false);
+    // X25519 cannot sign at all; the others can, and verifyBytes still refuses them.
+    if (pair.privateKey.asymmetricKeyType !== "x25519") {
+      const made = sign(null, Buffer.from("x"), pair.privateKey).toString("base64");
+      expect(verifyBytes(pair.publicKey, "x", made)).toBe(false);
+    } else {
+      expect(verifyBytes(pair.publicKey, "x", "AA==")).toBe(false);
+    }
   }
 
   const dir = join(root, "kinds");
   const creds = testCreds(dir);
   writeFileSync(join(dir, "trust", "keys", "admin", "rsa.pub"), spki(rsa.publicKey));
   writeFileSync(join(dir, "trust", "keys", "admin", "p256.pub"), spki(p256.publicKey));
+  writeFileSync(join(dir, "trust", "keys", "admin", "mldsa44.pub"), spki(mldsa44.publicKey));
   const logs: string[] = [];
   const srv = await new CnocServer({
     dataDir: join(dir, "data"),
@@ -115,25 +133,33 @@ test("only an Ed25519 key is a key", async () => {
     log: (l) => logs.push(l),
   }).start();
   try {
-    expect(logs.some((l) => l.includes("skipping admin/rsa.pub: not an Ed25519 key"))).toBe(true);
-    expect(logs.some((l) => l.includes("skipping admin/p256.pub: not an Ed25519 key"))).toBe(true);
+    expect(logs.some((l) => l.includes("skipping admin/rsa.pub:") && l.includes("is not allowed"))).toBe(true);
+    expect(logs.some((l) => l.includes("skipping admin/p256.pub:") && l.includes("is not allowed"))).toBe(true);
+    expect(logs.some((l) => l.includes("skipping admin/mldsa44.pub:") && l.includes("is not allowed"))).toBe(true);
     expect(srv.auth.counts()).toEqual({ admin: 1, submitter: 1 });
-    for (const [id, pair] of [
-      ["rsa", rsa],
-      ["p256", p256],
-    ] as const) {
+    for (const id of ["rsa", "p256", "mldsa44"]) {
       const url = new URL("/v1/jobs", srv.url);
-      const headers = signHeaders({
-        method: "GET",
-        target: requestTarget(url),
-        body: new Uint8Array(),
-        keyId: id,
-        privateKey: pair.privateKey,
+      // The key was not loaded, so the request is refused before any signature is checked.
+      const res = await fetch(url, {
+        headers: {
+          "x-cnoc-key": id,
+          "x-cnoc-ts": String(Math.floor(Date.now() / 1000)),
+          "x-cnoc-nonce": "abcdefghijklmnopqrstuv",
+          "x-cnoc-sig": "AA==",
+        },
       });
-      const res = await fetch(url, { headers });
       expect(res.status).toBe(401);
       expect((await res.json()).error).toBe("unknown key");
     }
+    expect(() =>
+      signHeaders({
+        method: "GET",
+        target: "/v1/jobs",
+        body: new Uint8Array(),
+        keyId: "rsa",
+        privateKey: rsa.privateKey,
+      }),
+    ).toThrow(/is not allowed/);
   } finally {
     await srv.stop();
   }

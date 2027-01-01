@@ -2,9 +2,16 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { keygenText, writeKeyPair } from "./auth/keygen";
+import { keygenText, parseAlg, writeKeyPair } from "./auth/keygen";
 import { describeAttempt, readSuppliedPublicKey } from "./auth/provenance";
-import { PRINCIPAL_ID, loadPrivateKey, requestTarget, signHeaders } from "./auth/sign";
+import {
+  DEFAULT_ALG,
+  ED25519_DEPRECATION,
+  PRINCIPAL_ID,
+  loadPrivateKey,
+  requestTarget,
+  signHeaders,
+} from "./auth/sign";
 import { CnocClient, loadClientConfig } from "./client/client";
 import { feedCommand } from "./feed";
 import { JobfileError, checkTemplate, isTemplate, parseJob } from "./jobfile";
@@ -19,7 +26,7 @@ const HELP = `cnoc - batch scheduling of agent harness sessions across persisten
 
 Run the services
   cnoc server [--data DIR] [--port 7878] [--host 127.0.0.1] [--config FILE] [--trust DIR] [--open-enrollment]
-  cnoc client [--config ~/.config/cnoc/client.json] [--state ~/.local/state/cnoc]
+  cnoc client [--config ~/.config/cnoc/client.json] [--state ~/.local/state/cnoc] [--alg ml-dsa-65|ml-dsa-87|ed25519|ecdsa-p384|ecdsa-p521]
   cnoc ingest DIR [--interval SECONDS]     submit every *.job under DIR/jobs, pulling DIR first if it is a git checkout
   cnoc feed [--every DUR] [--max 10] [--dry-run] -- COMMAND...
                                            submit each line COMMAND prints as a keyed template run (cnoc feed --help)
@@ -54,7 +61,7 @@ Hosts
                                            without it, the key the server stored is used
 
 Keys
-  cnoc keygen --id ID [--role admin|submitter] [--out FILE]
+  cnoc keygen --id ID [--role admin|submitter] [--alg ml-dsa-65|ml-dsa-87|ed25519|ecdsa-p384|ecdsa-p521] [--out FILE]
                                            write a signing key; print the public key to commit
 
 Changelog
@@ -323,7 +330,21 @@ async function main(): Promise<void> {
 
     case "client": {
       const config = loadClientConfig(str(flags.config, "~/.config/cnoc/client.json"));
-      const client = await new CnocClient({ config, stateDir: home(str(flags.state, "~/.local/state/cnoc")) }).start();
+      let alg = DEFAULT_ALG;
+      if (flags.alg === true) throw new CliError("--alg needs ml-dsa-65, ml-dsa-87, ed25519, ecdsa-p384 or ecdsa-p521");
+      if (typeof flags.alg === "string") {
+        try {
+          alg = parseAlg(flags.alg);
+        } catch (e) {
+          throw new CliError((e as Error).message);
+        }
+      }
+      if (alg === "ed25519") console.error(`cnoc: ${ED25519_DEPRECATION}`);
+      const client = await new CnocClient({
+        config,
+        stateDir: home(str(flags.state, "~/.local/state/cnoc")),
+        alg,
+      }).start();
       process.on("SIGINT", () => void client.stop().then(() => process.exit(0)));
       process.on("SIGTERM", () => void client.stop().then(() => process.exit(0)));
       return;
@@ -534,9 +555,19 @@ async function main(): Promise<void> {
       const id = str(flags.id, "");
       if (!PRINCIPAL_ID.test(id)) throw new CliError("--id is required: letters, digits, dot, underscore, dash");
       const out = home(str(flags.out, `~/.config/cnoc/${id}.key`));
+      if (flags.alg === true) throw new CliError("--alg needs ml-dsa-65, ml-dsa-87, ed25519, ecdsa-p384 or ecdsa-p521");
+      let alg = DEFAULT_ALG;
+      if (typeof flags.alg === "string") {
+        try {
+          alg = parseAlg(flags.alg);
+        } catch (e) {
+          throw new CliError((e as Error).message);
+        }
+      }
+      if (alg === "ed25519") console.error(`cnoc: ${ED25519_DEPRECATION}`);
       try {
-        const wrote = writeKeyPair({ id, out });
-        console.log(keygenText(id, role, out, wrote.pem));
+        const wrote = writeKeyPair({ id, out, alg });
+        console.log(keygenText(id, role, out, wrote.pem, alg));
       } catch (e) {
         throw new CliError((e as Error).message);
       }

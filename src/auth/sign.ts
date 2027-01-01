@@ -1,9 +1,24 @@
 /**
- * Ed25519 signatures for HTTP requests and for anything else that signs bytes.
+ * Signatures for HTTP requests and for anything else that signs bytes.
  * One canonical string, shared by the CLI, the host client and the server, so a
  * request is signed exactly as it is checked.
+ *
+ * The algorithm is read from the key: `asymmetricKeyType`, and for an EC key
+ * the curve as well. Nothing in the request names it, so a caller cannot ask
+ * for a weaker one. Ed25519 stays accepted so keys and run records made before
+ * ML-DSA keep verifying; new keys are ML-DSA. ECDSA P-384 and P-521 are
+ * accepted with a hash pinned to the curve.
  */
-import { type KeyObject, createHash, createPrivateKey, createPublicKey, randomBytes, sign, verify } from "node:crypto";
+import {
+  type KeyObject,
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  randomBytes,
+  sign,
+  verify,
+} from "node:crypto";
 
 /** How far a signed request's timestamp may sit from the server's clock, in seconds. Inclusive. */
 export const HTTP_SKEW_S = 300;
@@ -59,31 +74,108 @@ export function spkiPem(key: KeyObject): string {
   return createPublicKey(key).export({ type: "spki", format: "pem" }).toString();
 }
 
+/** Algorithms a key may use. Anything else is refused where the key is loaded. */
+export const ALLOWED_ALGS = ["ml-dsa-65", "ml-dsa-87", "ed25519", "ecdsa-p384", "ecdsa-p521"] as const;
+export type Alg = (typeof ALLOWED_ALGS)[number];
+export const DEFAULT_ALG: Alg = "ml-dsa-65";
+
 /**
- * Ed25519 and nothing else. `verify` would check a signature with whatever kind of key
- * it is handed, so a key of another kind is refused where it is loaded.
+ * Signature length in bytes. ECDSA uses IEEE P1363 (r || s), which is a fixed
+ * length: 96 bytes for P-384 and 132 for P-521. DER is refused.
  */
-export function ed25519(key: KeyObject): KeyObject {
-  if (key.asymmetricKeyType !== "ed25519") throw new Error(`not an Ed25519 key (${key.asymmetricKeyType ?? key.type})`);
+const SIG_BYTES: Record<Alg, number> = {
+  "ml-dsa-65": 3309,
+  "ml-dsa-87": 4627,
+  ed25519: 64,
+  "ecdsa-p384": 96,
+  "ecdsa-p521": 132,
+};
+
+export function isAlg(value: string): value is Alg {
+  return (ALLOWED_ALGS as readonly string[]).includes(value);
+}
+
+/**
+ * `generateKeyPairSync` accepts ML-DSA at runtime on Bun 1.5. The installed types
+ * do not list it yet, so the name is passed through one cast. EC curves are named
+ * the way OpenSSL reports them back.
+ */
+export function generateSigningKey(alg: Alg): { privateKey: KeyObject; publicKey: KeyObject } {
+  if (alg === "ecdsa-p384") return generateKeyPairSync("ec", { namedCurve: "secp384r1" });
+  if (alg === "ecdsa-p521") return generateKeyPairSync("ec", { namedCurve: "secp521r1" });
+  return generateKeyPairSync(alg as "ed25519");
+}
+
+export const ED25519_DEPRECATION =
+  "Ed25519 is deprecated for new signatures after 2027-12-31; use ml-dsa-65 unless this key must stay Ed25519.";
+
+/**
+ * The key, if its algorithm is one this server accepts. `verify` would otherwise
+ * check a signature with whatever kind of key it is handed, so another kind is
+ * refused where the key is loaded. The algorithm is read from the key, never
+ * from the request.
+ */
+export function allowedKey(key: KeyObject): KeyObject {
+  keyAlg(key);
   return key;
+}
+
+/**
+ * The algorithm, from the key alone. An EC key is `ec` whatever the curve, so
+ * the curve must be exactly secp384r1 or secp521r1. P-256 and secp256k1 are refused.
+ */
+export function keyAlg(key: KeyObject): Alg {
+  const type = key.asymmetricKeyType;
+  if (type === "ec") {
+    const curve = key.asymmetricKeyDetails?.namedCurve;
+    if (curve === "secp384r1") return "ecdsa-p384";
+    if (curve === "secp521r1") return "ecdsa-p521";
+    throw new Error(`key type ec (${curve ?? "unknown curve"}) is not allowed (${ALLOWED_ALGS.join(", ")})`);
+  }
+  if (type && isAlg(type)) return type;
+  throw new Error(`key type ${type ?? key.type} is not allowed (${ALLOWED_ALGS.join(", ")})`);
+}
+
+/** ECDSA hashes are pinned to the curve. Ed25519 and ML-DSA take no digest. */
+function digestOf(alg: Alg): "sha384" | "sha512" | null {
+  if (alg === "ecdsa-p384") return "sha384";
+  if (alg === "ecdsa-p521") return "sha512";
+  return null;
+}
+
+/** Sign with the key's own algorithm. ECDSA signatures are IEEE P1363, not DER. */
+export function signBytes(key: KeyObject, payload: string | Uint8Array): Buffer {
+  const alg = keyAlg(key);
+  const data = Buffer.from(payload);
+  const hash = digestOf(alg);
+  if (!hash) return sign(null, data, key);
+  return sign(hash, data, { key, dsaEncoding: "ieee-p1363" });
 }
 
 /** PEM (the form committed to cnocma) or raw SPKI DER in base64 (the form hosts store). */
 export function loadPublicKey(material: string): KeyObject {
   const text = material.trim();
-  if (text.includes("BEGIN PUBLIC KEY")) return ed25519(createPublicKey(text));
+  if (text.includes("BEGIN PUBLIC KEY")) return allowedKey(createPublicKey(text));
   const der = Buffer.from(text.replace(/\s+/g, ""), "base64");
   if (der.length === 0) throw new Error("empty public key");
-  return ed25519(createPublicKey({ key: der, format: "der", type: "spki" }));
+  return allowedKey(createPublicKey({ key: der, format: "der", type: "spki" }));
 }
 
 export function loadPrivateKey(material: string): KeyObject {
-  return ed25519(createPrivateKey(material));
+  return allowedKey(createPrivateKey(material));
 }
 
 export function verifyBytes(publicKey: KeyObject, payload: string | Uint8Array, sigB64: string): boolean {
   try {
-    return verify(null, Buffer.from(payload), ed25519(publicKey), Buffer.from(sigB64, "base64"));
+    const alg = keyAlg(publicKey);
+    const sig = Buffer.from(sigB64, "base64");
+    // The length is fixed by the key's algorithm. A signature of another length,
+    // including a DER ECDSA signature, cannot be this key's.
+    if (sig.length !== SIG_BYTES[alg]) return false;
+    const data = Buffer.from(payload);
+    const hash = digestOf(alg);
+    if (!hash) return verify(null, data, publicKey, sig);
+    return verify(hash, data, { key: publicKey, dsaEncoding: "ieee-p1363" }, sig);
   } catch {
     return false;
   }
@@ -102,7 +194,7 @@ export function signHeaders(opts: {
   const ts = String(Math.floor((opts.now ?? Date.now()) / 1000));
   const nonce = opts.nonce ?? randomBytes(16).toString("base64url");
   const payload = canonicalHttp(opts.method, opts.target, ts, nonce, opts.body);
-  const sig = sign(null, Buffer.from(payload), opts.privateKey).toString("base64");
+  const sig = signBytes(opts.privateKey, payload).toString("base64");
   return {
     [HEADER_KEY]: opts.keyId,
     [HEADER_TS]: ts,

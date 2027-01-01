@@ -3,14 +3,14 @@
  * a WebSocket per host client. If it is down nothing new starts; clients finish what
  * they are running and report when it is back.
  */
-import { createHash, createHmac, createPublicKey, randomBytes, verify } from "node:crypto";
+import { createHash, createHmac, createPublicKey, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Server as BunServer, ServerWebSocket } from "bun";
 import { HttpAuth } from "../auth/http";
 import { verifyRun } from "../auth/provenance";
 import { refuse } from "../auth/roles";
-import { MAX_BODY_BYTES, ed25519 } from "../auth/sign";
+import { MAX_BODY_BYTES, allowedKey, verifyBytes } from "../auth/sign";
 import type {
   ChangeEvent,
   ClientMsg,
@@ -359,8 +359,8 @@ export class CnocServer {
     }
     let ok = false;
     try {
-      const key = ed25519(createPublicKey({ key: Buffer.from(msg.pubkey, "base64"), format: "der", type: "spki" }));
-      ok = verify(null, Buffer.from(`cnoc-hello\n${msg.name}\n${ws.data.nonce}`), key, Buffer.from(msg.sig, "base64"));
+      const key = allowedKey(createPublicKey({ key: Buffer.from(msg.pubkey, "base64"), format: "der", type: "spki" }));
+      ok = verifyBytes(key, `cnoc-hello\n${msg.name}\n${ws.data.nonce}`, msg.sig);
     } catch {
       ok = false;
     }

@@ -221,7 +221,7 @@ git clone https://github.com/finbheara/cnoc && cd cnoc && bun install
 bun src/cli.ts server --host 0.0.0.0
 ```
 
-Put TLS in front of it, or keep it on a private network; the server speaks plain HTTP and a signature does not hide the body. Set `trustDir` in the server config to a checkout of the config repository (or to its `trust/keys` directory) so admin and submitter keys load. Only Ed25519 keys are accepted. `SIGHUP` re-reads them. Keeping the server running is up to you for now.
+Put TLS in front of it, or keep it on a private network; the server speaks plain HTTP and a signature does not hide the body. Set `trustDir` in the server config to a checkout of the config repository (or to its `trust/keys` directory) so admin and submitter keys load. Keys may be `ml-dsa-65`, `ml-dsa-87`, Ed25519, ECDSA P-384 or ECDSA P-521. New keys are `ml-dsa-65`. Ed25519 still verifies, and is deprecated for new signatures after 2027-12-31: re-key admins and hosts before 2028. P-384 and P-521 stay acceptable through 2028; new signatures with them are disallowed from 2033. `SIGHUP` re-reads the trust directory. Keeping the server running is up to you for now.
 
 ### Updates
 
@@ -238,7 +238,7 @@ Update the server and the clients follow. On the server: `git pull`, then restar
 
 **Each host:** run the [installer](#install-a-client). The client generates a key on first start and waits to be approved. The config it writes looks like [examples/client.json](examples/client.json).
 
-**Anywhere you administer from**, the `cnoc` command signs each request with an Ed25519 key. `cnoc keygen --role admin --id NAME` writes the private key (mode 0600) and prints the public key to commit as `trust/keys/admin/NAME.pub` in the config repository. `~/.config/cnoc/cli.json` is `{ "url", "key", "key_id" }`. `CNOC_URL`, `CNOC_KEY` and `CNOC_KEY_ID` override the file.
+**Anywhere you administer from**, the `cnoc` command signs each request with its key. `cnoc keygen --role admin --id NAME` writes an `ml-dsa-65` private key (mode 0600) and prints the public key to commit as `trust/keys/admin/NAME.pub` in the config repository. `--alg` may also be `ml-dsa-87`, `ed25519`, `ecdsa-p384` or `ecdsa-p521`; `ed25519` prints a deprecation warning. An Ed25519 key already in use keeps working. `~/.config/cnoc/cli.json` is `{ "url", "key", "key_id" }`. `CNOC_URL`, `CNOC_KEY` and `CNOC_KEY_ID` override the file.
 
 To move a running server from tokens to keys without a gap, add `key` and `key_id` to each `cli.json` and leave `token` there. The command sends both: a server not yet upgraded takes the token, and an upgraded one takes the signature and ignores the token. Once the server is upgraded, delete `token`. The server itself never accepts a token.
 
